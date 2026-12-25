@@ -1065,3 +1065,222 @@ def clipboard_set(text: str, widget: object | None = None) -> None:
     raise OSError("No clipboard tool available")
 
 
+def set_volume(level: int | None = None, delta: int | None = None,
+               mute: bool | None = None) -> str:
+    """Change the default sink volume. Returns a short status line."""
+    if shutil.which("wpctl"):
+        if mute is True:
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                           capture_output=True, timeout=3)
+            return "Muted."
+        if mute is False:
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                           capture_output=True, timeout=3)
+        if level is not None:
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
+                            f"{max(0, min(100, level))}%"],
+                           capture_output=True, timeout=3)
+            return f"Volume set to about {level}%."
+        if delta:
+            sign = "+" if delta > 0 else "-"
+            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
+                            f"{abs(delta)}%{sign}"],
+                           capture_output=True, timeout=3)
+            return "Volume changed."
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+                       capture_output=True, timeout=3)
+        return "Mute toggled."
+    if shutil.which("amixer"):
+        if mute is not None or (level is None and delta is None):
+            subprocess.run(["amixer", "-q", "set", "Master", "toggle"],
+                           capture_output=True, timeout=3)
+            return "Mute toggled."
+        if level is not None:
+            subprocess.run(["amixer", "-q", "set", "Master", f"{level}%"],
+                           capture_output=True, timeout=3)
+            return f"Volume set to about {level}%."
+        step = "5%+" if (delta or 0) > 0 else "5%-"
+        subprocess.run(["amixer", "-q", "set", "Master", step],
+                       capture_output=True, timeout=3)
+        return "Volume changed."
+    raise OSError("No volume control (wpctl / amixer) found")
+
+
+def media_action(action: str) -> str:
+    mapping = {"play_pause": "play-pause", "next": "next", "previous": "previous"}
+    key = mapping.get(action)
+    if key and shutil.which("playerctl"):
+        subprocess.run(["playerctl", key], capture_output=True, timeout=3)
+        return f"Done: {action.replace('_', ' ')}."
+    # GNOME media keys via dbus is unreliable; report the limit clearly.
+    raise OSError("Media keys need playerctl on Linux")
+
+
+def linux_apps() -> list[tuple[str, str]]:
+    """(display name, desktop file id) from installed .desktop files."""
+    apps: list[tuple[str, str]] = []
+    dirs = [Path("/usr/share/applications"),
+            Path.home() / ".local" / "share" / "applications"]
+    for folder in dirs:
+        if not folder.is_dir():
+            continue
+        for path in folder.glob("*.desktop"):
+            name = path.stem
+            try:
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("Name=") and not line.startswith("Name["):
+                        name = line.split("=", 1)[1].strip() or name
+                        break
+            except OSError:
+                continue
+            apps.append((name, path.stem))
+    return apps
+
+
+def launch_desktop(app_id: str) -> None:
+    desktop = app_id if app_id.endswith(".desktop") else f"{app_id}.desktop"
+    if shutil.which("gtk-launch"):
+        subprocess.Popen(["gtk-launch", desktop], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return
+    open_path(desktop)
+
+
+def run_shell(command: str, timeout: int = 60) -> str:
+    """Run a user command: PowerShell on Windows, bash on Linux."""
+    if IS_WINDOWS:
+        args = ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+    else:
+        args = ["bash", "-lc", command]
+    out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+                         **popen_kwargs())
+    text = (out.stdout + ("\n" + out.stderr if out.stderr.strip() else "")).strip()
+    return text or f"(no output, exit code {out.returncode})"
+
+
+# ---------- hotkeys ----------
+
+class Hotkeys:
+    """Global hotkeys when the session allows them; otherwise a no-op.
+
+    On Windows the pet still uses its own RegisterHotKey loop. This helper
+    is the Linux path: XGrabKey on Xorg, nothing on Wayland.
+    """
+
+    def __init__(self, bindings: dict[str, Callable[[], None]],
+                 post: Callable[[Callable[[], None]], None]) -> None:
+        self.bindings = bindings
+        self.post = post
+        self._stop = False
+        self.available = False
+
+    def start(self) -> bool:
+        if IS_WINDOWS or is_wayland() or not os.environ.get("DISPLAY"):
+            return False
+        try:
+            import threading
+            threading.Thread(target=self._x11_loop, daemon=True, name="hotkeys").start()
+            self.available = True
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def _x11_loop(self) -> None:
+        try:
+            import ctypes
+
+            x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            dpy = x11.XOpenDisplay(None)
+            if not dpy:
+                self.available = False
+                return
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            root = x11.XDefaultRootWindow(dpy)
+            x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+            x11.XStringToKeysym.restype = ctypes.c_ulong
+            x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XKeysymToKeycode.restype = ctypes.c_uint
+            # ControlMask | Mod1Mask
+            mods = 0x4 | 0x8
+            keys = {"space": "space", "v": "v", "s": "s", "l": "l"}
+            grabbed: dict[int, str] = {}
+            x11.XGrabKey.argtypes = [
+                ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            for name, keysym in keys.items():
+                if name not in self.bindings:
+                    continue
+                code = x11.XKeysymToKeycode(dpy, x11.XStringToKeysym(keysym.encode()))
+                if not code:
+                    continue
+                for extra in (0, 0x2, 0x10, 0x12):  # lock / numlock variants
+                    x11.XGrabKey(dpy, code, mods | extra, root, 1, 1, 1)
+                grabbed[code] = name
+            x11.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+            x11.XSelectInput(dpy, root, 1)  # KeyPressMask
+            # XEvent is large; read keycode from the KeyPress layout.
+            event = (ctypes.c_long * 24)()
+            x11.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            x11.XPending.argtypes = [ctypes.c_void_p]
+            while not self._stop:
+                if x11.XPending(dpy):
+                    x11.XNextEvent(dpy, event)
+                    etype = event[0] & 0xFFFFFFFF
+                    if etype == 2:  # KeyPress
+                        keycode = event[10] & 0xFF  # typical 64-bit layout; best effort
+                        # Fallback: xkey.keycode is at offset 84 on LP64
+                        raw = ctypes.cast(event, ctypes.POINTER(ctypes.c_char))
+                        keycode = raw[84] if True else keycode
+                        name = grabbed.get(keycode)
+                        if name and name in self.bindings:
+                            self.post(self.bindings[name])
+                else:
+                    time.sleep(0.05)
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+        except Exception:  # noqa: BLE001
+            self.available = False
+
+
+def apply_transparency(win: object, color: str) -> bool:
+    """Try Tk color-key transparency. False when the session paints a box."""
+    try:
+        win.attributes("-transparentcolor", color)  # type: ignore[attr-defined]
+        return True
+    except Exception:  # noqa: BLE001 - TclError on some Linux builds
+        return False
+
+
+def dpi_scale() -> float:
+    """UI scale. Linux reads Xft.dpi when present, else 1.0."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except (AttributeError, OSError):
+                ctypes.windll.user32.SetProcessDPIAware()
+            return ctypes.windll.user32.GetDpiForSystem() / 96
+        except (AttributeError, OSError):
+            return 1.0
+    raw = os.environ.get("BOBA_PET_SCALE") or os.environ.get("GDK_SCALE")
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            pass
+    try:
+        out = subprocess.run(["xrdb", "-query"], capture_output=True, text=True, timeout=1)
+        for line in out.stdout.splitlines():
+            if "Xft.dpi" in line:
+                dpi = float(line.split(":")[-1].strip())
+                return max(1.0, dpi / 96)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return 1.0
