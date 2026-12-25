@@ -215,3 +215,215 @@ def idle_seconds() -> float:
     return 0.0
 
 
+def idle_available() -> bool:
+    idle_seconds()
+    return bool(_idle_source) or IS_WINDOWS
+
+
+def _windows_idle() -> float | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LastInput(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        info = LastInput(ctypes.sizeof(LastInput), 0)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return 0.0
+        tick = ctypes.windll.kernel32.GetTickCount()
+        return ((tick - info.dwTime) & 0xFFFFFFFF) / 1000
+    except (AttributeError, OSError):
+        return None
+
+
+def _gnome_idle() -> float | None:
+    if not shutil.which("gdbus"):
+        return None
+    try:
+        out = subprocess.run(
+            ["gdbus", "call", "--session",
+             "--dest", "org.gnome.Mutter.IdleMonitor",
+             "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+             "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"],
+            capture_output=True, text=True, timeout=1.5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    match = re.search(r"uint64\s+(\d+)", out.stdout)
+    if not match:
+        return None
+    return int(match.group(1)) / 1000
+
+
+def _xss_idle() -> float | None:
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        import ctypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int),
+                        ("kind", ctypes.c_int), ("til_or_since", ctypes.c_ulong),
+                        ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xss = ctypes.cdll.LoadLibrary("libXss.so.1")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        try:
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(Info)
+            xss.XScreenSaverQueryInfo.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(Info)]
+            info = xss.XScreenSaverAllocInfo()
+            if not info:
+                return None
+            root = x11.XDefaultRootWindow(dpy)
+            if not xss.XScreenSaverQueryInfo(dpy, root, info):
+                return None
+            return info.contents.idle / 1000
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def work_area(root: object | None = None) -> tuple[int, int, int, int]:
+    """Screen area not covered by panels: (left, top, right, bottom)."""
+    if IS_WINDOWS:
+        area = _windows_work_area()
+        if area:
+            return area
+    area = _x11_work_area()
+    if area:
+        return area
+    if root is not None:
+        try:
+            w = int(root.winfo_screenwidth())  # type: ignore[attr-defined]
+            h = int(root.winfo_screenheight())  # type: ignore[attr-defined]
+            top = 32 if IS_LINUX else 0
+            return 0, top, w, h
+        except Exception:  # noqa: BLE001 - Tk may not be ready
+            pass
+    return 0, 0, 1920, 1080
+
+
+def _windows_work_area() -> tuple[int, int, int, int] | None:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
+        return rect.left, rect.top, rect.right, rect.bottom
+    except (AttributeError, OSError):
+        return None
+
+
+def _x11_work_area() -> tuple[int, int, int, int] | None:
+    if not os.environ.get("DISPLAY"):
+        return None
+    try:
+        import ctypes
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return None
+        try:
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            atom = x11.XInternAtom(dpy, b"_NET_WORKAREA", 0)
+            actual_type = ctypes.c_ulong()
+            actual_fmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bytes_after = ctypes.c_ulong()
+            prop = ctypes.c_void_p()
+            x11.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_void_p)]
+            status = x11.XGetWindowProperty(
+                dpy, x11.XDefaultRootWindow(dpy), atom, 0, 4, 0, 0,
+                ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+                ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop))
+            if status != 0 or not prop or nitems.value < 4:
+                return None
+            vals = (ctypes.c_long * nitems.value).from_address(prop.value)
+            x, y, w, h = int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3])
+            x11.XFree.argtypes = [ctypes.c_void_p]
+            x11.XFree(prop)
+            if w <= 0 or h <= 0:
+                return None
+            return x, y, x + w, y + h
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+# ---------- windows / foreground ----------
+
+def hwnd_of(win: object) -> int:
+    """Native window id. On Linux this is the Tk window id."""
+    try:
+        win.update_idletasks()  # type: ignore[attr-defined]
+        wid = int(win.winfo_id())  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        return 0
+    if not IS_WINDOWS:
+        return wid
+    try:
+        import ctypes
+        parent = ctypes.windll.user32.GetParent(wid)
+        return parent or wid
+    except (AttributeError, OSError):
+        return wid
+
+
+def focus_window_id(win: object) -> None:
+    """Bring a Tk popup to the front so its caret blinks."""
+    try:
+        widget_focus = getattr(win, "focus_force", None)
+        if IS_WINDOWS:
+            import ctypes
+            ctypes.windll.user32.SetForegroundWindow(hwnd_of(win))
+        else:
+            lift = getattr(win, "lift", None)
+            if lift:
+                lift()
+            attr = getattr(win, "attributes", None)
+            if attr:
+                try:
+                    win.attributes("-topmost", True)  # type: ignore[attr-defined]
+                except Exception:  # noqa: BLE001
+                    pass
+        if widget_focus:
+            widget_focus()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def foreground_app() -> tuple[str, str, int]:
+    """(window title, app name, window id) of the focused window, if known."""
+    if IS_WINDOWS:
+        return _windows_foreground()
+    if os.environ.get("DISPLAY"):
+        got = _x11_foreground()
+        if got[0] or got[1]:
+            return got
+    return "", "", 0
+
+
