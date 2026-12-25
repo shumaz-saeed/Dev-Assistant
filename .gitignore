@@ -1,0 +1,46 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+
+# Virtualenv (keep the folder on disk; never commit it)
+.venv/
+venv/
+
+# Python caches and build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.tox/
+build/
+dist/
+*.egg-info/
+
+# Pet data written at runtime
+shots/
+models/
+*.log
+*.vsix
+
+# Local editor / agent state
+.claude/
+.cursor/
+
+# Audit / compile scratch
+.pip-audit-tools/
+.pip-audit-cache/
+pip-wheel-metadata/
+
+# Node (unused, ignored if a tool drops it)
+node_modules/
+
+# Misc
+test folders/
+brag-output/
