@@ -427,3 +427,215 @@ def foreground_app() -> tuple[str, str, int]:
     return "", "", 0
 
 
+def _windows_foreground() -> tuple[str, str, int]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "", "", 0
+        length = user32.GetWindowTextLengthW(hwnd)
+        title = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title, length + 1)
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        exe = ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)
+        if handle:
+            size = wintypes.DWORD(520)
+            buf = ctypes.create_unicode_buffer(520)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                exe = buf.value.rsplit("\\", 1)[-1]
+            kernel32.CloseHandle(handle)
+        return title.value, exe, hwnd
+    except (AttributeError, OSError):
+        return "", "", 0
+
+
+def _x11_window_title(x11: object, dpy: object, win: int) -> str:
+    import ctypes
+
+    x11.XFetchName.argtypes = [ctypes.c_void_p, ctypes.c_ulong,  # type: ignore[attr-defined]
+                               ctypes.POINTER(ctypes.c_char_p)]
+    name = ctypes.c_char_p()
+    if x11.XFetchName(dpy, win, ctypes.byref(name)) and name.value:  # type: ignore[attr-defined]
+        title = name.value.decode("utf-8", "replace")
+        x11.XFree.argtypes = [ctypes.c_void_p]  # type: ignore[attr-defined]
+        x11.XFree(name)
+        return title
+    return ""
+
+
+def _x11_foreground() -> tuple[str, str, int]:
+    try:
+        import ctypes
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return "", "", 0
+        try:
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            root = x11.XDefaultRootWindow(dpy)
+            atom = x11.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 1)
+            actual_type = ctypes.c_ulong()
+            actual_fmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bytes_after = ctypes.c_ulong()
+            prop = ctypes.c_void_p()
+            x11.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_void_p)]
+            win = 0
+            if atom:
+                x11.XGetWindowProperty(
+                    dpy, root, atom, 0, 1, 0, 0,
+                    ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+                    ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop))
+                if prop and nitems.value:
+                    win = int((ctypes.c_ulong * 1).from_address(prop.value)[0])
+                    x11.XFree.argtypes = [ctypes.c_void_p]
+                    x11.XFree(prop)
+            if not win:
+                focused = ctypes.c_ulong()
+                revert = ctypes.c_int()
+                x11.XGetInputFocus.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+                    ctypes.POINTER(ctypes.c_int)]
+                x11.XGetInputFocus(dpy, ctypes.byref(focused), ctypes.byref(revert))
+                win = int(focused.value)
+            title = _x11_window_title(x11, dpy, win) if win else ""
+            app = _x11_wm_class(x11, dpy, win) if win else ""
+            return title, app, win
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return "", "", 0
+
+
+def _x11_wm_class(x11: object, dpy: object, win: int) -> str:
+    import ctypes
+
+    class XClassHint(ctypes.Structure):
+        _fields_ = [("res_name", ctypes.c_char_p), ("res_class", ctypes.c_char_p)]
+
+    hint = XClassHint()
+    x11.XGetClassHint.argtypes = [ctypes.c_void_p, ctypes.c_ulong,  # type: ignore[attr-defined]
+                                  ctypes.POINTER(XClassHint)]
+    if not x11.XGetClassHint(dpy, win, ctypes.byref(hint)):  # type: ignore[attr-defined]
+        return ""
+    name = (hint.res_class or hint.res_name or b"").decode("utf-8", "replace")
+    x11.XFree.argtypes = [ctypes.c_void_p]  # type: ignore[attr-defined]
+    if hint.res_name:
+        x11.XFree(hint.res_name)
+    if hint.res_class:
+        x11.XFree(hint.res_class)
+    return name
+
+
+def list_windows() -> list[dict]:
+    """Visible windows as {hwnd, title, app}. Empty on Wayland without X11."""
+    if IS_WINDOWS:
+        return []
+    if not os.environ.get("DISPLAY"):
+        return []
+    try:
+        import ctypes
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return []
+        try:
+            x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            root = x11.XDefaultRootWindow(dpy)
+            atom = x11.XInternAtom(dpy, b"_NET_CLIENT_LIST", 1)
+            if not atom:
+                return []
+            actual_type = ctypes.c_ulong()
+            actual_fmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bytes_after = ctypes.c_ulong()
+            prop = ctypes.c_void_p()
+            x11.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_void_p)]
+            x11.XGetWindowProperty(
+                dpy, root, atom, 0, 1024, 0, 0,
+                ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+                ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop))
+            out: list[dict] = []
+            if prop and nitems.value:
+                ids = (ctypes.c_ulong * nitems.value).from_address(prop.value)
+                for wid in ids:
+                    title = _x11_window_title(x11, dpy, int(wid))
+                    app = _x11_wm_class(x11, dpy, int(wid))
+                    if title or app:
+                        out.append({"hwnd": int(wid), "title": title, "app": app})
+                x11.XFree.argtypes = [ctypes.c_void_p]
+                x11.XFree(prop)
+            return out
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def focus_native(hwnd: int) -> bool:
+    """Focus a native window id. False when the session cannot do it."""
+    if not hwnd:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)
+            user32.SetForegroundWindow(hwnd)
+            return True
+        except (AttributeError, OSError):
+            return False
+    if not os.environ.get("DISPLAY"):
+        return False
+    try:
+        import ctypes
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return False
+        try:
+            x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XSetInputFocus.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            x11.XRaiseWindow(dpy, hwnd)
+            x11.XSetInputFocus(dpy, hwnd, 1, 0)
+            x11.XFlush.argtypes = [ctypes.c_void_p]
+            x11.XFlush(dpy)
+            return True
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
