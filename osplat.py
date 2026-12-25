@@ -639,3 +639,216 @@ def focus_native(hwnd: int) -> bool:
         return False
 
 
+def find_window_for_pids(pids: list[int]) -> int:
+    """Best-effort top-level window belonging to one of these pids (X11)."""
+    if not pids:
+        return 0
+    if IS_WINDOWS:
+        return 0  # claude_pet keeps the Win32 EnumWindows path
+    wanted = set(pids)
+    for win in list_windows():
+        pid = _x11_window_pid(win["hwnd"])
+        if pid in wanted:
+            return int(win["hwnd"])
+    return 0
+
+
+def _x11_window_pid(hwnd: int) -> int:
+    if not os.environ.get("DISPLAY") or not hwnd:
+        return 0
+    try:
+        import ctypes
+
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return 0
+        try:
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            atom = x11.XInternAtom(dpy, b"_NET_WM_PID", 1)
+            if not atom:
+                return 0
+            actual_type = ctypes.c_ulong()
+            actual_fmt = ctypes.c_int()
+            nitems = ctypes.c_ulong()
+            bytes_after = ctypes.c_ulong()
+            prop = ctypes.c_void_p()
+            x11.XGetWindowProperty.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_void_p)]
+            x11.XGetWindowProperty(
+                dpy, hwnd, atom, 0, 1, 0, 0,
+                ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+                ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop))
+            pid = 0
+            if prop and nitems.value:
+                pid = int((ctypes.c_ulong * 1).from_address(prop.value)[0])
+                x11.XFree.argtypes = [ctypes.c_void_p]
+                x11.XFree(prop)
+            return pid
+        finally:
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay(dpy)
+    except (OSError, AttributeError, ValueError):
+        return 0
+
+
+def minimize_native(hwnd: int) -> None:
+    if not hwnd:
+        return
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.user32.ShowWindow(hwnd, 6)
+        except (AttributeError, OSError):
+            pass
+        return
+    if shutil.which("xdotool"):
+        subprocess.run(["xdotool", "windowminimize", str(hwnd)],
+                       capture_output=True, timeout=3)
+
+
+# ---------- TTS / chime ----------
+
+_speak_proc: subprocess.Popen | None = None
+
+
+def speak(text: str) -> subprocess.Popen | None:
+    """Start speaking text. Returns the process so the caller can stop it."""
+    global _speak_proc
+    stop_speaking()
+    clean = " ".join((text or "").split())
+    if not clean:
+        return None
+    try:
+        if IS_WINDOWS:
+            script = Path(__file__).resolve().parent / "speak.ps1"
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script)],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, **popen_kwargs())
+            assert proc.stdin is not None
+            proc.stdin.write(clean.encode("utf-8"))
+            proc.stdin.close()
+        elif shutil.which("spd-say"):
+            proc = subprocess.Popen(
+                ["spd-say", "-w", clean],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            return None
+    except OSError:
+        return None
+    _speak_proc = proc
+    return proc
+
+
+def stop_speaking(proc: subprocess.Popen | None = None) -> None:
+    global _speak_proc
+    target = proc or _speak_proc
+    if target is not None and target.poll() is None:
+        try:
+            target.kill()
+        except OSError:
+            pass
+    if IS_LINUX and shutil.which("spd-say"):
+        subprocess.run(["spd-say", "-C"], capture_output=True, timeout=2)
+    if target is _speak_proc or proc is None:
+        _speak_proc = None
+
+
+def play_chime() -> None:
+    """Short notification sound for the water reminder."""
+    if IS_WINDOWS:
+        try:
+            import winsound
+            for freq, ms in ((1047, 140), (1319, 140), (1568, 140), (2093, 260)):
+                winsound.Beep(freq, ms)
+        except (ImportError, RuntimeError):
+            pass
+        return
+    players = [
+        ["canberra-gtk-play", "-i", "complete"],
+        ["canberra-gtk-play", "-i", "bell"],
+        ["paplay", "/usr/share/sounds/freedesktop/stereo/complete.oga"],
+        ["pw-play", "/usr/share/sounds/freedesktop/stereo/complete.oga"],
+    ]
+    for args in players:
+        if shutil.which(args[0]) and (len(args) < 2 or args[0].startswith("canberra")
+                                      or Path(args[-1]).exists()):
+            try:
+                subprocess.run(args, capture_output=True, timeout=4)
+                return
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    if shutil.which("spd-say"):
+        subprocess.run(["spd-say", "-w", "ding"], capture_output=True, timeout=4)
+
+
+# ---------- screenshot ----------
+
+def virtual_screen() -> tuple[int, int, int, int]:
+    """(x, y, width, height) spanning the desktop."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            return metrics(76), metrics(77), metrics(78), metrics(79)
+        except (AttributeError, OSError):
+            pass
+    left, top, right, bottom = work_area()
+    # work_area already excludes panels; snipping wants the full screen
+    try:
+        import tkinter as tk
+        root = tk._default_root  # type: ignore[attr-defined]
+        if root is not None:
+            return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
+    except Exception:  # noqa: BLE001
+        pass
+    return left, top, max(1, right - left), max(1, bottom - top)
+
+
+def grab_png(path: Path | None = None) -> Path:
+    """Capture the screen to a PNG. Raises OSError with a clear reason."""
+    dest = path or Path(os.environ.get("TMPDIR", "/tmp")) / f"boba-shot-{int(time.time())}.png"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if IS_WINDOWS:
+        raise OSError("Windows capture uses snip.grab")
+    # Portal waits on a GLib loop; keep that off the Tk thread.
+    if threading.current_thread() is threading.main_thread():
+        box: dict = {}
+
+        def work() -> None:
+            try:
+                box["path"] = _grab_png_linux(dest)
+            except Exception as exc:  # noqa: BLE001
+                box["error"] = exc
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(16)
+        if "path" in box:
+            return box["path"]
+        raise OSError(str(box.get("error") or "Screenshot timed out"))
+    return _grab_png_linux(dest)
+
+
+def _grab_png_linux(dest: Path) -> Path:
+    errors: list[str] = []
+    for grabber in (_portal_screenshot, _gnome_screenshot_cli, _grim_screenshot,
+                    _x11_screenshot):
+        try:
+            grabber(dest)
+            if dest.is_file() and dest.stat().st_size > 0:
+                return dest
+        except Exception as exc:  # noqa: BLE001 - try the next backend
+            errors.append(f"{grabber.__name__}: {exc}")
+    raise OSError("Screenshot is not available on this session"
+                  + (f" ({'; '.join(errors)})" if errors else ""))
+
+
