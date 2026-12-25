@@ -852,3 +852,216 @@ def _grab_png_linux(dest: Path) -> Path:
                   + (f" ({'; '.join(errors)})" if errors else ""))
 
 
+def grab_bgra(x: int, y: int, w: int, h: int) -> bytes:
+    """Screen rectangle as top-down BGRA. Linux captures then crops."""
+    png = grab_png()
+    raw, pw, ph = png_to_bgra(png.read_bytes())
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(pw, x0 + max(1, w)), min(ph, y0 + max(1, h))
+    cw, ch = max(1, x1 - x0), max(1, y1 - y0)
+    out = bytearray(cw * ch * 4)
+    for row in range(ch):
+        src = ((y0 + row) * pw + x0) * 4
+        dst = row * cw * 4
+        out[dst:dst + cw * 4] = raw[src:src + cw * 4]
+    try:
+        png.unlink()
+    except OSError:
+        pass
+    return bytes(out)
+
+
+def png_to_bgra(data: bytes) -> tuple[bytes, int, int]:
+    """Decode an 8-bit RGB/RGBA PNG to BGRA. Stdlib only."""
+    import struct
+    import zlib
+
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise OSError("not a PNG")
+    pos = 8
+    width = height = 0
+    bit_depth = color = 0
+    raw = b""
+    while pos + 8 <= len(data):
+        size = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if kind == b"IHDR":
+            width, height, bit_depth, color = struct.unpack(">IIBB", chunk[:10])
+        elif kind == b"IDAT":
+            raw += chunk
+        elif kind == b"IEND":
+            break
+    if bit_depth != 8 or color not in (2, 6) or not width:
+        raise OSError("unsupported PNG format")
+    channels = 3 if color == 2 else 4
+    decoded = zlib.decompress(raw)
+    stride = width * channels
+    rows = []
+    prev = bytearray(stride)
+    i = 0
+    for _ in range(height):
+        filt = decoded[i]
+        i += 1
+        row = bytearray(decoded[i:i + stride])
+        i += stride
+        _png_unfilter(filt, row, prev, channels)
+        rows.append(row)
+        prev = row
+    out = bytearray(width * height * 4)
+    for y, row in enumerate(rows):
+        for x in range(width):
+            s = x * channels
+            d = (y * width + x) * 4
+            r, g, b = row[s], row[s + 1], row[s + 2]
+            a = row[s + 3] if channels == 4 else 255
+            out[d:d + 4] = bytes((b, g, r, a))
+    return bytes(out), width, height
+
+
+def _png_unfilter(filt: int, row: bytearray, prev: bytearray, bpp: int) -> None:
+    if filt == 0:
+        return
+    for i in range(len(row)):
+        left = row[i - bpp] if i >= bpp else 0
+        up = prev[i]
+        ul = prev[i - bpp] if i >= bpp else 0
+        if filt == 1:
+            row[i] = (row[i] + left) & 255
+        elif filt == 2:
+            row[i] = (row[i] + up) & 255
+        elif filt == 3:
+            row[i] = (row[i] + ((left + up) // 2)) & 255
+        elif filt == 4:
+            row[i] = (row[i] + _paeth(left, up, ul)) & 255
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _portal_screenshot(dest: Path) -> None:
+    try:
+        import gi
+        from gi.repository import Gio, GLib
+    except ImportError as exc:
+        raise OSError("python3-gi is not available") from exc
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    token = f"boba{os.getpid()}{int(time.time() * 1000) % 100000}"
+    sender = bus.get_unique_name()[1:].replace(".", "_")
+    request_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    loop = GLib.MainLoop()
+    result: dict = {}
+
+    def on_response(_c, _s, _p, _i, _sig, params) -> None:
+        result["params"] = params.unpack()
+        loop.quit()
+
+    bus.signal_subscribe(None, "org.freedesktop.portal.Request", "Response",
+                         request_path, None, Gio.DBusSignalFlags.NONE, on_response)
+    proxy = Gio.DBusProxy.new_sync(
+        bus, Gio.DBusProxyFlags.NONE, None,
+        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Screenshot", None)
+    opts = {"handle_token": GLib.Variant("s", token),
+            "interactive": GLib.Variant("b", False)}
+    proxy.call_sync("Screenshot", GLib.Variant("(sa{sv})", ("", opts)),
+                    Gio.DBusCallFlags.NONE, 8000, None)
+
+    def timed_out() -> bool:
+        result["timeout"] = True
+        loop.quit()
+        return False
+
+    GLib.timeout_add_seconds(12, timed_out)
+    loop.run()
+    if result.get("timeout") or "params" not in result:
+        raise OSError("desktop portal screenshot timed out")
+    code, payload = result["params"]
+    if code != 0:
+        raise OSError("desktop portal screenshot was cancelled or denied")
+    uri = str(payload.get("uri") or "")
+    src = Path(uri[7:] if uri.startswith("file://") else uri)
+    if not src.is_file():
+        raise OSError("portal screenshot file missing")
+    dest.write_bytes(src.read_bytes())
+
+
+def _gnome_screenshot_cli(dest: Path) -> None:
+    exe = shutil.which("gnome-screenshot")
+    if not exe:
+        raise OSError("gnome-screenshot not installed")
+    subprocess.run([exe, "-f", str(dest)], check=True, timeout=10,
+                   capture_output=True)
+
+
+def _grim_screenshot(dest: Path) -> None:
+    exe = shutil.which("grim")
+    if not exe:
+        raise OSError("grim not installed")
+    subprocess.run([exe, str(dest)], check=True, timeout=10, capture_output=True)
+
+
+def _x11_screenshot(dest: Path) -> None:
+    if session_type() == "wayland":
+        raise OSError("X11 grab skipped on Wayland")
+    try:
+        import gi
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gdk
+    except (ImportError, ValueError) as exc:
+        raise OSError("Gdk not available") from exc
+    root = Gdk.get_default_root_window()
+    if root is None:
+        raise OSError("no root window")
+    w, h = root.get_width(), root.get_height()
+    if w <= 0 or h <= 0:
+        raise OSError("empty root window")
+    pix = Gdk.pixbuf_get_from_window(root, 0, 0, w, h)
+    if pix is None:
+        raise OSError("Gdk grab failed")
+    pix.savev(str(dest), "png", [], [])
+
+
+# ---------- clipboard / media / apps ----------
+
+def clipboard_get(widget: object | None = None) -> str:
+    if widget is not None:
+        try:
+            return str(widget.clipboard_get())  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001
+            pass
+    for args in (["wl-paste", "-n"], ["xclip", "-selection", "clipboard", "-o"],
+                 ["xsel", "-b", "-o"]):
+        if shutil.which(args[0]):
+            try:
+                out = subprocess.run(args, capture_output=True, timeout=3)
+                if out.returncode == 0:
+                    return out.stdout.decode("utf-8", "replace")
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+    return ""
+
+
+def clipboard_set(text: str, widget: object | None = None) -> None:
+    if widget is not None:
+        try:
+            widget.clipboard_clear()  # type: ignore[attr-defined]
+            widget.clipboard_append(text)  # type: ignore[attr-defined]
+            widget.update()  # type: ignore[attr-defined]
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    payload = text.encode("utf-8")
+    for args in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b", "-i"]):
+        if shutil.which(args[0]):
+            subprocess.run(args, input=payload, timeout=3, capture_output=True)
+            return
+    raise OSError("No clipboard tool available")
+
+
