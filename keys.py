@@ -118,3 +118,138 @@ class Counter:
             return False
         self._stop.clear()
 
+        def run() -> None:
+            fds: list[int] = []
+            try:
+                for path in devices:
+                    try:
+                        fds.append(os.open(path, os.O_RDONLY | os.O_NONBLOCK))
+                    except OSError:
+                        continue
+                if not fds:
+                    return
+                while not self._stop.is_set():
+                    for fd in fds:
+                        try:
+                            chunk = os.read(fd, _EVENT_SIZE * 32)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            continue
+                        for off in range(0, len(chunk) - _EVENT_SIZE + 1, _EVENT_SIZE):
+                            _s, _us, etype, code, value = struct.unpack(
+                                _EVENT_FMT, chunk[off:off + _EVENT_SIZE])
+                            if etype != EV_KEY:
+                                continue
+                            # Count presses only; ignore auto-repeat (value 2).
+                            # The key code is used only to skip repeats and is
+                            # never stored.
+                            if value == 1 and code not in self.down:
+                                self.down.add(code)
+                                with self.lock:
+                                    self.pending += 1
+                            elif value == 0:
+                                self.down.discard(code)
+                    time.sleep(0.02)
+            finally:
+                for fd in fds:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        self.thread = threading.Thread(target=run, daemon=True, name="key-counter")
+        self.thread.start()
+        self.available = True
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+        if osplat.IS_WINDOWS and self.thread and self.thread_id:
+            ctypes.windll.user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)  # WM_QUIT
+        self.thread = None
+
+    def _on_key(self, code: int, wparam: int, lparam: int) -> int:
+        if code == 0:
+            info = ctypes.cast(lparam, ctypes.POINTER(_KbdLL)).contents
+            if not info.flags & LLKHF_INJECTED:
+                if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                    if info.vkCode not in self.down:
+                        self.down.add(info.vkCode)
+                        with self.lock:
+                            self.pending += 1
+                elif wparam in (WM_KEYUP, WM_SYSKEYUP):
+                    self.down.discard(info.vkCode)
+        if not osplat.IS_WINDOWS:
+            return 0
+        return ctypes.windll.user32.CallNextHookEx(None, code, wparam, lparam)
+
+    def take(self) -> int:
+        with self.lock:
+            n, self.pending = self.pending, 0
+        return n
+
+
+def today() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def stats(state: dict) -> dict:
+    return state.setdefault("keys", {"total": 0, "days": {}, "best": ["", 0]})
+
+
+def add(state: dict, n: int) -> tuple[bool, bool]:
+    """Add n presses to today and the total.
+
+    Returns (new_record_today, milestone_crossed): the first time today
+    beats the best day so far, and when the total passes a MILESTONE.
+    """
+    if n <= 0:
+        return False, False
+    k = stats(state)
+    day = today()
+    before_total = k.get("total", 0)
+    k["total"] = before_total + n
+    k["days"][day] = k["days"].get(day, 0) + n
+    for old in sorted(k["days"])[:-DAYS_KEPT]:
+        del k["days"][old]
+    best_day, best = k.get("best") or ["", 0]
+    record = False
+    if k["days"][day] > best:
+        record = best > 0 and best_day != day  # beat an older day's record
+        k["best"] = [day, k["days"][day]]
+    milestone = before_total // MILESTONE < k["total"] // MILESTONE
+    return record, milestone
+
+
+def today_count(state: dict) -> int:
+    return stats(state)["days"].get(today(), 0)
+
+
+def short(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 10_000:
+        return f"{n / 1000:.0f}k"
+    if n >= 1000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
+
+
+def summary(state: dict) -> str:
+    """Markdown for the stats bubble."""
+    k = stats(state)
+    days = k["days"]
+    last7 = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400))
+             for i in range(6, -1, -1)]
+    top = max([days.get(d, 0) for d in last7] + [1])
+    bars = "\n".join(
+        f"`{time.strftime('%a', time.strptime(d, '%Y-%m-%d'))} "
+        f"{'█' * round(10 * days.get(d, 0) / top):<10}` {days.get(d, 0):,}"
+        for d in last7)
+    best_day, best = k.get("best") or ["", 0]
+    best_line = (f"\nBest day: **{best:,}** "
+                 f"({time.strftime('%d %b', time.strptime(best_day, '%Y-%m-%d'))})"
+                 if best_day else "")
+    return (f"⌨ **Today: {today_count(state):,} keys**\n"
+            f"All time: **{k.get('total', 0):,}**{best_line}\n\n{bars}")
