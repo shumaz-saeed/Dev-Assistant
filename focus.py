@@ -178,3 +178,205 @@ class _BlendFunction(ctypes.Structure):
                 ("AlphaFormat", ctypes.c_ubyte)]
 
 
+class _BitmapInfoHeader(ctypes.Structure):
+    _fields_ = [("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD),
+                ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG),
+                ("biClrUsed", wintypes.DWORD), ("biClrImportant", wintypes.DWORD)]
+
+
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST, WS_EX_TRANSPARENT = 0x8, 0x20
+WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE = 0x80, 0x80000, 0x8000000
+ULW_ALPHA, AC_SRC_ALPHA = 0x2, 0x1
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+HWND_TOPMOST = -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x1, 0x2, 0x10
+
+# Own DLL handles so these argtypes never clash with other ctypes users.
+_user32 = _gdi32 = None
+if osplat.IS_WINDOWS:
+    _user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    _user32.GetDC.argtypes = [wintypes.HWND]
+    _user32.GetDC.restype = wintypes.HDC
+    _user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = wintypes.LONG
+    _user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                     wintypes.UINT]
+    _user32.UpdateLayeredWindow.argtypes = [
+        wintypes.HWND, wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+        ctypes.POINTER(wintypes.SIZE), wintypes.HDC, ctypes.POINTER(wintypes.POINT),
+        wintypes.COLORREF, ctypes.POINTER(_BlendFunction), wintypes.DWORD]
+    _user32.UpdateLayeredWindow.restype = wintypes.BOOL
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateDIBSection.argtypes = [wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+                                        ctypes.POINTER(ctypes.c_void_p),
+                                        wintypes.HANDLE, wintypes.DWORD]
+    _gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+
+
+def edge_pixels(w: int, h: int, band: int, rgb: tuple[int, int, int],
+                max_alpha: int) -> bytes:
+    """Top-down premultiplied BGRA: color fading in from every screen edge."""
+    r, g, b = rgb
+    cache: dict[int, bytes] = {}
+
+    def px(frac: float) -> bytes:
+        a = round(frac * max_alpha)
+        if a not in cache:
+            cache[a] = bytes((b * a // 255, g * a // 255, r * a // 255, a))
+        return cache[a]
+
+    falloff = [(1 - d / band) ** 2.6 for d in range(band)]
+    mid = w - 2 * band
+    rows: dict[int, bytes] = {}
+    out = []
+    for y in range(h):
+        dy = min(y, h - 1 - y, band)
+        if dy not in rows:
+            ay = falloff[dy] if dy < band else 0.0
+            # corners: the two edges add up like overlapping light
+            side = [px(1 - (1 - ay) * (1 - fx)) for fx in falloff]
+            rows[dy] = b"".join(side) + px(ay) * mid + b"".join(reversed(side))
+        out.append(rows[dy])
+    return b"".join(out)
+
+
+class EdgeGlow:
+    """Soft purple haze along all screen edges. Click-through, never focused."""
+
+    BREATH_SECONDS = 4.0
+
+    def __init__(self, root: tk.Tk, band: int, max_alpha: int = 165) -> None:
+        self.root = root
+        self.band = band
+        self.max_alpha = max_alpha
+        self.win: tk.Toplevel | None = None
+        self.hwnd = 0
+        self.screen_dc = None
+        self.mem_dc = None
+        self.size = (0, 0)
+        self.visible = False
+        self.level = 0.0
+        self.fades: list[tuple[float, float, float]] = []  # (to, seconds, ease)
+        self.fade_from = (0.0, 0.0)  # (level at start, start time)
+        self.alpha_drawn = -1
+        self.t0 = time.perf_counter()
+
+    def _build(self) -> bool:
+        if self.win is not None:
+            return bool(self.hwnd)
+        if not osplat.IS_WINDOWS or _user32 is None:
+            return False
+        try:
+            self.win = tk.Toplevel(self.root)
+            self.win.overrideredirect(True)
+            self.win.withdraw()
+            self.win.attributes("-topmost", True)
+            w = _user32.GetSystemMetrics(0)
+            h = _user32.GetSystemMetrics(1)
+            self.win.geometry(f"{w}x{h}+0+0")
+            hwnd = hwnd_of(self.win)
+            ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            _user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                                   ex | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                                   | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+                                   | WS_EX_TOPMOST)
+            band = min(self.band, w // 3, h // 3)
+            pixels = edge_pixels(w, h, band, GLOW_RGB, self.max_alpha)
+            header = _BitmapInfoHeader(ctypes.sizeof(_BitmapInfoHeader), w, -h,
+                                       1, 32, 0, 0, 0, 0, 0, 0)
+            self.screen_dc = _user32.GetDC(None)
+            self.mem_dc = _gdi32.CreateCompatibleDC(self.screen_dc)
+            bits = ctypes.c_void_p()
+            bitmap = _gdi32.CreateDIBSection(self.mem_dc, ctypes.byref(header), 0,
+                                             ctypes.byref(bits), None, 0)
+            if not bitmap or not bits.value:
+                return False
+            ctypes.memmove(bits.value, pixels, len(pixels))
+            _gdi32.SelectObject(self.mem_dc, bitmap)
+            self.hwnd = hwnd
+            self.size = (w, h)
+            self._push(0, full=True)
+            return True
+        except (AttributeError, OSError, tk.TclError):
+            self.hwnd = 0
+            return False
+
+    def _push(self, alpha: int, full: bool = False) -> None:
+        blend = _BlendFunction(0, 0, alpha, AC_SRC_ALPHA)
+        if full:
+            dst = wintypes.POINT(0, 0)
+            src = wintypes.POINT(0, 0)
+            size = wintypes.SIZE(*self.size)
+            _user32.UpdateLayeredWindow(self.hwnd, self.screen_dc,
+                                        ctypes.byref(dst), ctypes.byref(size),
+                                        self.mem_dc, ctypes.byref(src), 0,
+                                        ctypes.byref(blend), ULW_ALPHA)
+        else:  # shape unchanged: only the overall opacity moves
+            _user32.UpdateLayeredWindow(self.hwnd, None, None, None, None, None,
+                                        0, ctypes.byref(blend), ULW_ALPHA)
+        self.alpha_drawn = alpha
+
+    def _fade(self, *steps: tuple[float, float, float]) -> None:
+        self.fades = list(steps)
+        self.fade_from = (self.level, time.perf_counter())
+
+    def show(self) -> None:
+        if not self._build():
+            return
+        if not self.visible:
+            self.visible = True
+            _user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+        self._fade((1.0, 1.2, 1))
+
+    def hide(self) -> None:
+        if self.visible:
+            self._fade((0.0, 0.9, 0))
+
+    def celebrate(self) -> None:
+        """Bright flash, then the glow melts away."""
+        if self.visible:
+            self._fade((1.6, 0.25, 1), (0.0, 1.8, 0))
+
+    def raise_(self) -> None:
+        if self.visible:
+            _user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+    def animating(self) -> bool:
+        return bool(self.fades)
+
+    def step(self, now: float) -> None:
+        if not self.visible:
+            return
+        if self.fades:
+            to, dur, rising = self.fades[0]
+            start_level, start = self.fade_from
+            p = min((now - start) / dur, 1.0)
+            ease = ease_out_cubic if rising else ease_in_cubic
+            self.level = start_level + (to - start_level) * ease(p)
+            if p >= 1:
+                self.fades.pop(0)
+                self.fade_from = (self.level, now)
+                if not self.fades and self.level <= 0:
+                    self.visible = False
+                    self._push(0)
+                    _user32.ShowWindow(self.hwnd, SW_HIDE)
+                    return
+        phase = (now - self.t0) * 2 * math.pi / self.BREATH_SECONDS
+        breath = 0.7 + 0.3 * (0.5 + 0.5 * math.sin(phase))
+        alpha = max(0, min(255, round(255 * self.level * breath)))
+        if alpha != self.alpha_drawn:
+            self._push(alpha)
