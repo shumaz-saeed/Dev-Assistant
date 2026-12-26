@@ -209,3 +209,180 @@ class ClaudeTokens:
 
 
 # ---------- Codex ----------
+def _tail_events(path: Path, nbytes: int = 512 * 1024) -> list[dict]:
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            raw = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out = []
+    for line in raw.splitlines()[1 if size > nbytes else 0:]:
+        if '"token_count"' in line:
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out
+
+
+def codex_usage() -> dict | None:
+    """Codex plan limits (newest log) and today's tokens, or None."""
+    if not CODEX_DIR.is_dir():
+        return None
+    files = []
+    for back in range(8):  # logs live in sessions/YYYY/MM/DD/
+        day = date.today() - timedelta(days=back)
+        folder = CODEX_DIR / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}"
+        if folder.is_dir():
+            files += list(folder.glob("*.jsonl"))
+    if not files:
+        return None
+    files.sort(key=lambda f: f.stat().st_mtime)
+    today_dir = CODEX_DIR / f"{date.today():%Y/%m/%d}"
+    tokens, limits, at = 0, {}, 0.0
+    for path in files:
+        events = _tail_events(path)
+        if path.parent == today_dir:
+            totals = [((e.get("payload") or {}).get("info") or {}).get(
+                "total_token_usage", {}).get("total_tokens", 0) for e in events]
+            tokens += max(totals or [0])
+        for e in reversed(events):
+            rl = (e.get("payload") or {}).get("rate_limits")
+            if rl:
+                if path.stat().st_mtime >= at:
+                    at = path.stat().st_mtime
+                    limits = rl
+                break
+    out: dict = {"tokens": tokens, "time": at}
+    for name, key in (("primary", "five_hour"), ("secondary", "seven_day")):
+        win = limits.get(name) or {}
+        if win:
+            minutes = win.get("window_minutes") or 0
+            out[key if minutes in (300, 10080) or not minutes else
+                ("five_hour" if minutes < 1440 else "seven_day")] = {
+                "pct": float(win.get("used_percent") or 0),
+                "resets_at": win.get("resets_at")}
+    out["plan"] = limits.get("plan_type") or ""
+    return out
+
+
+# ---------- one summary for the pet ----------
+def fresh_window(win: dict | None, now: float) -> dict | None:
+    """A limit window, or zero use once its reset time has passed."""
+    if not win:
+        return None
+    resets = win.get("resets_at")
+    if resets and float(resets) < now:
+        return {"pct": 0.0, "resets_at": None}
+    return win
+
+
+def snapshot(claude_tokens: ClaudeTokens | None = None) -> dict:
+    """{provider: {"pct": worst limit % or None, "windows": {...}, ...}}."""
+    now = time.time()
+    data = load()
+    out: dict = {}
+    accounts = {}
+    for account, rec in (data.get("claude") or {}).items():
+        if now - rec.get("time", 0) > STALE_LIMITS:
+            continue
+        wins = {k: w for k in WINDOWS if (w := fresh_window(rec.get(k), now))}
+        if wins:
+            accounts[account] = {"windows": wins, "time": rec.get("time", 0)}
+    claude: dict = {"accounts": accounts}
+    if accounts:  # the meter shows the account used most recently
+        latest = max(accounts.values(), key=lambda a: a["time"])
+        claude["windows"] = latest["windows"]
+        claude["pct"] = max(w["pct"] for w in latest["windows"].values())
+    if claude_tokens is not None:
+        claude["tokens"] = claude_tokens.scan()
+    out["claude"] = claude
+    codex = codex_usage()
+    if codex:
+        wins = {k: w for k in WINDOWS if (w := fresh_window(codex.get(k), now))}
+        out["codex"] = {"windows": wins, "tokens": codex["tokens"],
+                        "plan": codex.get("plan", "")}
+        if wins:
+            out["codex"]["pct"] = max(w["pct"] for w in wins.values())
+    today = date.today().isoformat()
+    for provider, day in (data.get("pet") or {}).items():
+        if day.get("day") != today:
+            continue
+        entry = {"tokens": day.get("tokens", 0), "requests": day.get("requests", 0)}
+        if day.get("limit"):
+            used = day["limit"] - day.get("remaining", 0)
+            entry["pct"] = 100.0 * used / day["limit"]
+            entry["limit"] = day["limit"]
+        out[provider] = entry
+    return out
+
+
+def short_tokens(n: float) -> str:
+    if n >= 1e6:
+        return f"{n / 1e6:.1f}M"
+    if n >= 1e3:
+        return f"{n / 1e3:.0f}k"
+    return str(int(n))
+
+
+def reset_text(resets_at: object) -> str:
+    try:
+        t = datetime.fromtimestamp(float(resets_at))  # type: ignore[arg-type]
+    except (TypeError, ValueError, OSError):
+        return ""
+    if t.date() == date.today():
+        return t.strftime("%I:%M %p").lstrip("0").lower()
+    return t.strftime("%a %I:%M %p").replace(" 0", " ").lower()
+
+
+def ring_text(entry: dict) -> tuple[float, str]:
+    """(progress 0..1, pill text) for the usage ring."""
+    wins = entry.get("windows") or {}
+    if wins:  # the fuller window is the one that will stop you
+        key = max(wins, key=lambda k: wins[k]["pct"])
+        pct = wins[key]["pct"]
+        return pct / 100, f"{WINDOWS[key]} {pct:.0f}%"
+    if entry.get("pct") is not None:
+        return entry["pct"] / 100, f"day {entry['pct']:.0f}%"
+    tokens = entry.get("tokens")
+    if isinstance(tokens, dict):
+        tokens = tokens.get("input", 0) + tokens.get("output", 0) + tokens.get(
+            "cache_write", 0)
+    if tokens:
+        return 0.0, short_tokens(tokens)
+    if entry.get("requests"):
+        return 0.0, f"{entry['requests']} req"
+    return 0.0, "—"
+
+
+def describe(provider: str, name: str, entry: dict) -> str:
+    """Markdown lines for the usage panel."""
+    lines = [f"**{name}**" + (f" ({entry['plan']})" if entry.get("plan") else "")]
+    for key, win in (entry.get("windows") or {}).items():
+        when = reset_text(win.get("resets_at"))
+        lines.append(f"- {WINDOWS[key]} limit: **{win['pct']:.0f}%** used"
+                     + (f", resets {when}" if when else ""))
+    if provider == "claude" and len(entry.get("accounts") or {}) > 1:
+        for account, rec in entry["accounts"].items():
+            bits = " · ".join(f"{WINDOWS[k]} {w['pct']:.0f}%" for k, w in rec["windows"].items())
+            lines.append(f"- {account or 'main'} account: {bits}")
+    tokens = entry.get("tokens")
+    if isinstance(tokens, dict):
+        new = tokens["input"] + tokens["output"] + tokens["cache_write"]
+        if new or tokens["cache_read"]:
+            lines.append(f"- today: {short_tokens(new)} tokens "
+                         f"({short_tokens(tokens['output'])} written, "
+                         f"{short_tokens(tokens['cache_read'])} cache reads)")
+    elif tokens:
+        lines.append(f"- today: {short_tokens(tokens)} tokens")
+    if entry.get("requests"):
+        req = f"- today: {entry['requests']} requests"
+        if entry.get("limit"):
+            req += f" of {entry['limit']:,} a day ({entry['pct']:.0f}%)"
+        lines.append(req)
+    if len(lines) == 1:
+        lines.append("- nothing used today")
+    return "\n".join(lines)
