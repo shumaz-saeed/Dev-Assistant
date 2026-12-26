@@ -124,3 +124,130 @@ def default_checklist(event: dict) -> list[dict]:
     return [_item(t) for t in items]
 
 
+def add_item(ws: dict, text: str) -> None:
+    if text.strip():
+        ws["checklist"].append(_item(text.strip()))
+
+
+def toggle_item(ws: dict, item_id: str) -> None:
+    for it in ws["checklist"]:
+        if it["id"] == item_id:
+            it["done"] = not it["done"]
+
+
+def remove_item(ws: dict, item_id: str) -> None:
+    ws["checklist"] = [it for it in ws["checklist"] if it["id"] != item_id]
+
+
+def open_items(ws: dict) -> list[str]:
+    return [it["text"] for it in ws["checklist"] if not it["done"]]
+
+
+def readiness(ws: dict) -> tuple[int, int]:
+    done = sum(1 for it in ws["checklist"] if it["done"])
+    return done, len(ws["checklist"])
+
+
+# ---------- time ----------
+def submit_at(event: dict) -> float | None:
+    return hackathons._instant(event.get("submissionDeadline"))
+
+
+def time_left_text(event: dict, now: float) -> str:
+    kind, at = hackathons.phase(event, now)
+    if kind == "submit" and at:
+        return hackathons.duration(at - now)
+    return hackathons.countdown(event, kind, at, now)
+
+
+def badge_text(event: dict, now: float) -> str:
+    """Short text for the badge under the pet: "⚡ NaSCon · 1d 4h"."""
+    kind, at = hackathons.phase(event, now)
+    name = event.get("name", "Hackathon")
+    name = name if len(name) <= 18 else name[:17] + "…"
+    if kind in ("submit", "register", "starts") and at:
+        verb = {"submit": "", "register": "register ", "starts": "starts "}[kind]
+        return f"⚡ {name} · {verb}{hackathons.duration(at - now)}"
+    return f"⚡ {name} · {hackathons.countdown(event, kind, at, now)}"
+
+
+def due_milestone(event: dict, ws: dict, now: float) -> tuple[float, str] | None:
+    """The newest deadline nudge that is due and not shown yet."""
+    kind, at = hackathons.phase(event, now)
+    if kind != "submit" or at is None:
+        return None
+    left_h = (at - now) / 3600
+    due = [(h, text) for h, text in MILESTONES if left_h <= h and h not in ws["nudged"]]
+    if not due:
+        return None
+    for h, _t in due:  # older ones were missed while away: count them as shown
+        ws["nudged"].append(h)
+    return min(due)
+
+
+# ---------- project folder ----------
+def guess_project(event: dict, index: list[dict]) -> list[dict]:
+    """Projects whose names look like the event's, best first (no model call)."""
+    import projects  # local import: projects pulls in more than this module needs
+    name = event.get("name", "")
+    query = re.sub(r"(?i)\b(hackathon|hack|20\d\d|'\d\d|cup|global|challenge)\b", " ", name)
+    ranked = projects.rank(query.strip() or name, index, {})
+    return [p for score, p in ranked if score > 0][:5]
+
+
+# ---------- context for the pet's own chats ----------
+def chat_context(event: dict, ws: dict, now: float) -> str:
+    details = event.get("details") or {}
+    todo = open_items(ws)[:6]
+    bits = [f"The user is in hackathon mode for {event.get('name')}"
+            f" ({time_left_text(event, now)} to submit)"]
+    if details.get("theme"):
+        bits.append(f"theme: {details['theme']}")
+    if ws.get("project"):
+        bits.append(f"project folder: {ws['project']}")
+    if todo:
+        bits.append("still to do: " + "; ".join(todo))
+    return " " + ", ".join(bits) + ". Keep advice hackathon-practical: scope, demo, deadline."
+
+
+# ---------- prompt coach ----------
+def worth_coaching(prompt: str) -> bool:
+    text = prompt.strip()
+    return (len(text) >= COACH_MIN_CHARS and not text.startswith(("/", "!", "<"))
+            and "[Request interrupted" not in text)
+
+
+def coach_prompt(event: dict, ws: dict, prompt: str, now: float) -> str:
+    details = event.get("details") or {}
+    theme = " · ".join(str(v) for v in (details.get("theme"), details.get("notes")) if v)
+    return COACH_PROMPT.format(
+        name=event.get("name", "Hackathon"), theme=theme or "not given",
+        left=time_left_text(event, now),
+        project=ws.get("project") or "not linked",
+        todo="; ".join(open_items(ws)[:6]) or "nothing listed",
+        prompt=prompt.strip()[:4000])
+
+
+def parse_coach(reply: str) -> dict | None:
+    """{"score": int, "better": str, "tips": [str]} from the model's reply."""
+    m = re.search(r"SCORE:\s*(\d+)", reply)
+    better = re.search(r"BETTER:\s*\n?(.*?)(?:\n\s*TIPS:|\Z)", reply, re.S)
+    tips = re.search(r"TIPS:\s*(.*)", reply, re.S)
+    if not better or not better.group(1).strip():
+        return None
+    tip_lines = [t.strip(" -•*\t") for t in (tips.group(1).splitlines() if tips else [])]
+    return {"score": max(1, min(10, int(m.group(1)))) if m else 0,
+            "better": better.group(1).strip().strip("`").strip(),
+            "tips": [t for t in tip_lines if t][:2]}
+
+
+def in_folder(cwd: str, folder: str) -> bool:
+    if not cwd or not folder:
+        return False
+    a = os.path.normcase(os.path.abspath(cwd))
+    b = os.path.normcase(os.path.abspath(folder))
+    return a == b or a.startswith(b.rstrip("\\/") + os.sep)
+
+
+def now() -> float:
+    return time.time()
