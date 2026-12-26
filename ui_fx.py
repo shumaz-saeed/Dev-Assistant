@@ -169,3 +169,106 @@ MONO_FONTS = ("Cascadia Mono", "Consolas", "Ubuntu Mono", "DejaVu Sans Mono",
               "Courier New")
 
 
+def pick_font(*families: str) -> str:
+    available = set(tkfont.families())
+    for name in families + UI_FONTS:
+        if name in available:
+            return name
+    return families[-1] if families else "TkDefaultFont"
+
+
+def setup_markdown(widget: tk.Text, fg: str, muted: str, accent: str,
+                   code_bg: str, base_font: tuple) -> None:
+    family, size = base_font[0], base_font[1]
+    mono = pick_font(*MONO_FONTS)
+    widget.tag_configure("b", font=(family, size, "bold"))
+    widget.tag_configure("i", font=(family, size, "italic"))
+    widget.tag_configure("bi", font=(family, size, "bold italic"))
+    widget.tag_configure("h", font=(family, size + 1, "bold"), foreground=fg,
+                         spacing1=4, spacing3=2)
+    widget.tag_configure("code", font=(mono, size - 1), background=code_bg,
+                         foreground="#D9CCF5")
+    widget.tag_configure("pre", font=(mono, size - 1), background=code_bg,
+                         foreground=fg, lmargin1=8, lmargin2=8, rmargin=8,
+                         spacing1=0, spacing3=0)
+    widget.tag_configure("li", lmargin1=4, lmargin2=18)
+    widget.tag_configure("bullet", foreground=accent)
+    widget.tag_configure("quote", foreground=muted, lmargin1=10, lmargin2=10)
+    widget.tag_configure("link", foreground="#8AB4F8", underline=True)
+    widget.tag_bind("link", "<Enter>", lambda _e: widget.configure(cursor="hand2"))
+    widget.tag_bind("link", "<Leave>", lambda _e: widget.configure(cursor="arrow"))
+    widget.tag_configure("hidden", elide=True)
+
+
+INLINE = re.compile(
+    r"(\*\*\*(.+?)\*\*\*)|(\*\*(.+?)\*\*)|(__(.+?)__)|(`([^`]+)`)"
+    r"|(\[([^\]]+)\]\((https?://[^)\s]+)\))|(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])"
+    r"|(https?://[^\s)]+)")
+
+
+def _insert_inline(widget: tk.Text, text: str, tags: tuple) -> None:
+    pos = 0
+    for m in INLINE.finditer(text):
+        if m.start() > pos:
+            widget.insert("end", text[pos:m.start()], tags)
+        if m.group(2):
+            widget.insert("end", m.group(2), tags + ("bi",))
+        elif m.group(4) or m.group(6):
+            widget.insert("end", m.group(4) or m.group(6), tags + ("b",))
+        elif m.group(8):
+            widget.insert("end", f" {m.group(8)} ", tags + ("code",))
+        elif m.group(10):
+            _insert_link(widget, m.group(10), m.group(11), tags)
+        elif m.group(12):
+            widget.insert("end", m.group(12), tags + ("i",))
+        elif m.group(13):
+            _insert_link(widget, m.group(13), m.group(13), tags)
+        pos = m.end()
+    if pos < len(text):
+        widget.insert("end", text[pos:], tags)
+
+
+def _insert_link(widget: tk.Text, label: str, url: str, tags: tuple) -> None:
+    name = f"link-{widget.index('end')}"
+    widget.insert("end", label, tags + ("link", name))
+    widget.tag_bind(name, "<Button-1>", lambda _e: webbrowser.open(url))
+
+
+def render_markdown(widget: tk.Text, md: str, base: tuple = ()) -> str:
+    """Append markdown to a Text widget with tags. Returns the plain text."""
+    lines = md.replace("\r\n", "\n").split("\n")
+    in_code = False
+    plain: list[str] = []
+    for n, line in enumerate(lines):
+        last = n == len(lines) - 1
+        nl = "" if last else "\n"
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            widget.insert("end", line + nl, base + ("pre",))
+            plain.append(line)
+            continue
+        heading = re.match(r"^\s*#{1,6}\s+(.*)", line)
+        bullet = re.match(r"^(\s*)[-*+]\s+(.*)", line)
+        number = re.match(r"^(\s*)(\d+)[.)]\s+(.*)", line)
+        quote = re.match(r"^\s*>\s?(.*)", line)
+        if heading:
+            _insert_inline(widget, heading.group(1), base + ("h",))
+            plain.append(heading.group(1))
+        elif bullet:
+            widget.insert("end", "•  ", base + ("li", "bullet"))
+            _insert_inline(widget, bullet.group(2), base + ("li",))
+            plain.append("•  " + bullet.group(2))
+        elif number:
+            widget.insert("end", f"{number.group(2)}.  ", base + ("li", "bullet"))
+            _insert_inline(widget, number.group(3), base + ("li",))
+            plain.append(f"{number.group(2)}.  {number.group(3)}")
+        elif quote:
+            _insert_inline(widget, quote.group(1), base + ("quote",))
+            plain.append(quote.group(1))
+        else:
+            _insert_inline(widget, line, base)
+            plain.append(line)
+        widget.insert("end", nl, base)
+    return "\n".join(plain)
