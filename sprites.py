@@ -373,3 +373,247 @@ def compose_floppy(eyes: str = "open", mouth: str = "closed", tail: int = 0,
 
 
 # ---------- Shellby: a snail whose shell is a retro CRT status screen ----------
+def compose_snail(eyes: str = "open", mouth: str = "closed", tail: int = 0,
+                  hat_lift: int = 0, busy: int | None = None, sound: int = 0,
+                  zzz: int = 0) -> Grid:
+    cv = Canvas()
+    asleep = eyes == "sleep"
+    sway = (0, 1, 0, -1)[tail % 4] if not asleep else 0
+    # eye-stalk antennas with glowing tips
+    for base_x, top_x in ((4, 3 + sway), (9, 10 + sway)):
+        cv.dots({(base_x, 10), ((base_x + top_x) // 2, 9), (top_x, 8)}, "Q")
+        cv.part(rect(top_x, 6, top_x + 1, 7), "k2" if asleep else "v")
+    # slug body and head
+    slug = rows({11: (3, 10)} | {y: (2, 11) for y in range(12, 22)}
+                | {22: (2, 27), 23: (2, 29), 24: (2, 30), 25: (2, 30), 26: (3, 29)})
+    cv.part(slug, "Q")
+    cv.dots(rect(4, 26, 28, 26), "q")
+    # face on the head
+    look, tilt = gaze_shift(eyes)
+    if eyes in ("blink", "sleep"):
+        cv.dots({(4, 16), (5, 16), (8, 16), (9, 16)}, "E")
+    elif eyes == "happy":
+        cv.dots({(4, 16), (5, 15), (6, 16), (8, 16), (9, 15), (10, 16)}, "E")
+    else:
+        # looking down: pupils drop into the lower half (the mouth sits just below)
+        top = (13 if eyes == "wide" else 14) + tilt
+        bot = 16 + min(tilt, 0)
+        cv.dots(rect(4 + look, top, 5 + look, bot) | rect(8 + look, top, 9 + look, bot), "E")
+        if tilt <= 0:
+            cv.dots({(4 + look, top), (8 + look, top)}, "w")
+    cv.dots({(3, 18), (10, 18)}, "P")
+    if mouth == "open":
+        cv.dots(rect(6, 18, 7, 19), "M")
+    else:
+        cv.dots({(5, 18), (6, 19), (7, 19), (8, 18)}, "K")
+    # CRT monitor shell (bobs up when happy)
+    up = hat_lift
+    cv.part(rect(13, 5 - up, 30, 21 - up), "X")
+    cv.dots(rect(13, 20 - up, 30, 21 - up), "x")
+    cv.dots(rect(15, 19 - up, 19, 19 - up), "B")
+    cv.dots({(26, 19 - up), (28, 19 - up)}, "c")
+    cv.part(rect(15, 7 - up, 28, 17 - up), "k2" if asleep else "k")
+    if not asleep:
+        cv.dots({(16, 8 - up), (17, 8 - up), (16, 9 - up)}, "k3")
+    ox, oy = 15, 7 - up  # screen origin, 14x11 pixels
+
+    def screen(px: Pixels) -> None:
+        cv.dots({(ox + x, oy + y) for x, y in px}, "v")
+
+    if asleep:
+        pass
+    elif busy is not None:  # loading bar
+        screen({(x, 3) for x in range(1, 13)} | {(x, 7) for x in range(1, 13)}
+               | rect(1, 4, 1, 6) | rect(12, 4, 12, 6))
+        screen(rect(3, 5, 3 + 2 * (busy % 4) + 1, 5))
+    elif sound:  # live waveform
+        heights = (1, 3, 2, 5, 1, 3, 5, 2, 1, 3, 4, 2)
+        for i in range(12):
+            h = heights[(i + tail) % len(heights)]
+            screen({(1 + i, 5 - h // 2 + j) for j in range(h)})
+    elif mouth == "open":  # text scrolling out
+        widths = (10, 6, 11, 4, 8)
+        for r in range(4):
+            screen({(1 + x, 2 + r * 2) for x in range(widths[(r + tail) % 5])})
+    elif eyes == "happy":  # heart
+        screen({(4, 2), (5, 2), (8, 2), (9, 2)} | rect(3, 3, 10, 4)
+               | rect(4, 5, 9, 5) | rect(5, 6, 8, 6) | {(6, 7), (7, 7)})
+    else:  # prompt with a blinking cursor
+        screen({(2, 3), (3, 4), (4, 5), (3, 6), (2, 7)})
+        if tail % 2 == 0:
+            screen(rect(6, 7, 8, 7))
+    return finish_overlays(cv, 0, zzz)  # waveform is on the screen
+
+
+CHARACTERS = {
+    "Detective Cat": compose_cat,
+    "Jar-Bot": compose_jarbot,
+    "Agent Floppy": compose_floppy,
+    "Shellby (CRT Snail)": compose_snail,
+}
+DEFAULT_CHARACTER = "Detective Cat"
+
+
+def load_plugin_characters() -> None:
+    """Register every sprite_<name>.py found next to this file."""
+    for path in sorted(Path(__file__).resolve().parent.glob("sprite_*.py")):
+        key = path.stem.removeprefix("sprite_")
+        try:
+            mod = importlib.import_module(path.stem)
+            fn = getattr(mod, f"compose_{key}")
+        except Exception:  # a broken plugin must not take the pet down
+            continue
+        PALETTE.update(getattr(mod, "EXTRA_PALETTE", {}))
+        name = getattr(mod, "NAME", key.replace("_", " ").title())
+        CHARACTERS[name] = fn
+        if getattr(mod, "FACING", None):
+            FACING[name] = mod.FACING
+
+
+# The way each character's art faces (its head, or the side away from its
+# tail). Walking the other way mirrors the frame so it faces where it goes.
+# Characters not listed are drawn front-on and never mirror.
+FACING = {"Detective Cat": "left", "Shellby (CRT Snail)": "left",
+          "Blue Bot": "right", "Gentleman": "right", "Goggles": "right"}
+SCREEN = {"k", "k2", "k3", "v"}  # snail CRT pixels, kept readable when mirrored
+
+
+def flipped(grid: Grid) -> Grid:
+    """Mirror a frame left-right, then un-mirror any CRT screen (text stays readable)."""
+    out = [row[::-1] for row in grid]
+    for row in out:
+        cols = [x for x, c in enumerate(row) if c in SCREEN]
+        if len(cols) > 2:
+            a, b = cols[0], cols[-1]
+            row[a:b + 1] = row[a:b + 1][::-1]
+    return out
+
+
+# Mood marks, drawn on top of any character after mirroring (so a "!" never
+# turns around). They sit in the corners, where the characters leave room.
+MARKS = {
+    # "!" for "Claude Code needs you"
+    "alert": [(rect(27, 0, 28, 4), "A"), (rect(27, 6, 28, 7), "A")],
+    # sweat drop for "something went wrong"
+    "sweat": [({(4, 8), (3, 9), (4, 9), (3, 10), (4, 10), (5, 10), (4, 11)}, "dr"),
+              ({(3, 10)}, "dr2")],
+}
+THINK_DOTS = [rect(22, 3, 23, 4), rect(25, 2, 26, 3), rect(28, 1, 29, 2)]
+SPARKLES = [{(3, 2), (2, 3), (3, 3), (4, 3), (3, 4)},
+            {(28, 5), (27, 6), (28, 6), (29, 6), (28, 7)}]
+
+
+def add_mark(grid: Grid, mark: str, frame: int) -> Grid:
+    """Paint a mood mark ("think", "alert", "sweat", "sparkle") on a frame.
+
+    Marks get a dark outline only where the frame is empty, so they never
+    cut into the character.
+    """
+    if mark == "think":  # "..." thought dots filling in one by one
+        layers = [(px, "W") for px in THINK_DOTS[:frame % 4]]
+    elif mark == "sparkle":
+        layers = [(SPARKLES[frame % 2], "y")]
+    elif mark == "alert" and frame % 2:  # blinks
+        layers = []
+    else:
+        layers = MARKS.get(mark, [])
+    grid = [row[:] for row in grid]
+    for px, color in layers:
+        for x, y in px:
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = x + dx, y + dy
+                if 0 <= nx < SIZE and 0 <= ny < SIZE and grid[ny][nx] is None:
+                    grid[ny][nx] = "K"
+        for x, y in px:
+            if 0 <= x < SIZE and 0 <= y < SIZE:
+                grid[y][x] = color
+    return grid
+
+
+def compose(character: str = DEFAULT_CHARACTER, **pose: object) -> Grid:
+    """Build one 32x32 frame for the given character and pose.
+
+    Besides the character's own pose options, `facing` mirrors the frame and
+    `mark` / `mark_f` add a mood mark (see add_mark) and its animation frame.
+    """
+    facing = pose.pop("facing", None)
+    mark = pose.pop("mark", None)
+    mark_f = int(pose.pop("mark_f", 0) or 0)
+    flip = bool(facing) and FACING.get(character, facing) != facing
+    eyes = pose.get("eyes")
+    if flip and isinstance(eyes, str):  # the mirror turns left/right back
+        swap = {"left": "right", "right": "left"}
+        pose["eyes"] = "_".join(swap.get(p, p) for p in eyes.split("_"))
+    grid = CHARACTERS.get(character, compose_cat)(**pose)  # type: ignore[arg-type]
+    if flip:
+        grid = flipped(grid)
+    return add_mark(grid, mark, mark_f) if mark else grid
+
+
+CACHE_MAX = 256  # scaled frames kept (each is ~100 KB at the default zoom)
+
+
+class SpriteCache:
+    """Turns composed frames into scaled Tk images, built once per pose."""
+
+    def __init__(self, transparent: str, scale: int = SCALE,
+                 rim: str | None = None, rim_px: int = 1) -> None:
+        self.transparent = transparent
+        self.scale = scale
+        self.rim = rim  # light outline color, so the pet shows on dark wallpapers
+        self.rim_px = rim_px
+        self.cache: dict[tuple, tk.PhotoImage] = {}  # oldest first (LRU)
+
+    def set_rim(self, rim: str | None) -> None:
+        if rim != self.rim:
+            self.rim = rim
+            self.cache.clear()
+
+    def get(self, **pose: object) -> tk.PhotoImage:
+        key = tuple(sorted(pose.items()))
+        img = self.cache.pop(key, None)
+        if img is None:
+            grid = compose(**pose)  # type: ignore[arg-type]
+            img = self.outlined(grid) if self.rim else self.plain(grid)
+            while len(self.cache) >= CACHE_MAX:  # bounded: no slow memory creep
+                self.cache.pop(next(iter(self.cache)))
+        self.cache[key] = img  # re-insert: most recently used goes last
+        return img
+
+    def plain(self, grid: Grid) -> tk.PhotoImage:
+        img = tk.PhotoImage(width=SIZE, height=SIZE)
+        img.put(" ".join(
+            "{" + " ".join(PALETTE[c] if c else self.transparent for c in row) + "}"
+            for row in grid))
+        return img.zoom(self.scale)
+
+    def outlined(self, grid: Grid) -> tk.PhotoImage:
+        """Scaled frame with a thin rim drawn at screen resolution.
+
+        The rim is rim_px screen pixels wide (not one sprite pixel, which
+        would look chunky) and hugs the outside of the silhouette.
+        """
+        s, n, w = self.scale, SIZE * self.scale, self.rim_px
+        if w == 1:  # plus-shaped reach keeps 1px corners crisp
+            reach = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        else:
+            reach = [(dx, dy) for dx in range(-w, w + 1) for dy in range(-w, w + 1)
+                     if (dx or dy) and dx * dx + dy * dy <= w * w + 1]
+        colors = [[PALETTE[c] if c else None for c in row] for row in grid]
+        pixels = [[colors[y // s][x // s] for x in range(n)] for y in range(n)]
+        for y in range(n):
+            row = pixels[y]
+            for x in range(n):
+                if row[x] is None or row[x] == self.rim:
+                    continue
+                for dx, dy in reach:
+                    nx, ny = x + dx, y + dy
+                    if 0 <= nx < n and 0 <= ny < n and pixels[ny][nx] is None:
+                        pixels[ny][nx] = self.rim
+        img = tk.PhotoImage(width=n, height=n)
+        img.put(" ".join("{" + " ".join(c or self.transparent for c in row) + "}"
+                         for row in pixels))
+        return img
+
+
+load_plugin_characters()
