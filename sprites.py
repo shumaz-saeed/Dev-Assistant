@@ -207,3 +207,169 @@ def finish_overlays(cv: Canvas, sound: int, zzz: int) -> Grid:
     return cv.grid
 
 
+def compose_cat(eyes: str = "open", mouth: str = "closed", tail: int = 0,
+                hat_lift: int = 0, busy: int | None = None, sound: int = 0,
+                zzz: int = 0) -> Grid:
+    """Detective cat: fedora, trench coat, magnifying glass when thinking."""
+    cv = Canvas()
+    cv.part(TAILS[tail % len(TAILS)], "O")
+    cv.dots(TAIL_STRIPE & TAILS[tail % len(TAILS)], "S")
+
+    cv.part(BODY, "C")
+    cv.dots(COAT_SHADOW, "c")
+    cv.part(CHEST, "W", outline=False)
+    cv.dots(LAPEL, "c")
+    cv.dots(BELT, "c")
+    cv.dots(BUCKLE, "G")
+    cv.part(PAWS, "W")
+    cv.dots(PAW_SPLIT, "K")
+
+    cv.part(EAR_L | EAR_R, "O")
+    cv.dots(INNER_EAR | mirror(INNER_EAR), "P")
+    cv.part(HEAD, "O")
+    cv.dots(HEAD_STRIPES, "S")
+    cv.dots(BLUSH, "P")
+    shape, shine = EYES[eyes]
+    cv.dots(shape, "E")
+    cv.dots(shine, "w")
+    cv.dots(NOSE, "P")
+    if mouth == "open":
+        cv.dots(MOUTH_OPEN, "M")
+        cv.dots(TONGUE, "T")
+    else:
+        cv.dots(MOUTH_CLOSED, "K")
+
+    lift = -hat_lift
+    shift = lambda px: {(x, y + lift) for x, y in px}  # noqa: E731
+    cv.part(shift(HAT_BRIM) | shift(HAT_CROWN) - shift(HAT_DENT), "H")
+    cv.dots(shift(HAT_BAND), "B")
+    cv.dots(shift(HAT_SHINE), "h")
+
+    if busy is not None:
+        ring, lens, glint, handle = magnifier(busy % 2, 0)
+        cv.dots(handle, "R")
+        cv.part(ring, "G")
+        cv.dots(lens, "L")
+        cv.dots(glint, "w")
+        cv.part(PAW_UP, "W")
+    return finish_overlays(cv, sound, zzz)
+
+
+# ---------- Jar-Bot: a spark creature living in a glass-jar robot head ----------
+def compose_jarbot(eyes: str = "open", mouth: str = "closed", tail: int = 0,
+                   hat_lift: int = 0, busy: int | None = None, sound: int = 0,
+                   zzz: int = 0) -> Grid:
+    cv = Canvas()
+    asleep = eyes == "sleep"
+    # tank treads; the tread marks roll while thinking
+    cv.part(rows({27: (9, 22), 28: (8, 23), 29: (8, 23), 30: (9, 22)}), "D")
+    roll = (busy or 0) % 3
+    cv.dots({(x, y) for x in range(9 + roll, 23, 3) for y in (28, 29)}, "h")
+    # torso with chest panel and LEDs
+    cv.part(rect(10, 19, 21, 26), "B")
+    cv.dots(rect(10, 26, 21, 26), "b")
+    cv.part(rect(13, 21, 19, 23), "D")
+    lit = (busy if busy is not None else tail) % 3
+    for i, (x, color) in enumerate(((14, "g"), (16, "y"), (18, "A"))):
+        cv.dots({(x, 22)}, color if (i == lit and not asleep) else "h")
+    # arms; the right one waves when happy
+    cv.part(rect(7, 20, 9, 21) | rect(6, 22, 8, 23), "Y")
+    if hat_lift:
+        cv.part(rect(22, 17, 24, 18) | rect(23, 15, 25, 16), "Y")
+    else:
+        cv.part(rect(22, 20, 24, 21) | rect(23, 22, 25, 23), "Y")
+    cv.part(rect(12, 18, 19, 18), "Y")  # neck
+    # glass jar head, lid and antenna (lid pops up when happy)
+    lid_y = 4 - hat_lift
+    cv.part(rows({y: (9, 22) for y in range(6, 17)} | {17: (10, 21)}), "j")
+    cv.dots({(10, y) for y in range(8, 15)} | {(11, 8)}, "w")
+    cv.part(rect(10, lid_y, 21, lid_y + 1), "Y")
+    cv.dots(rect(10, lid_y, 21, lid_y), "y2")
+    cv.dots({(15, lid_y - 2), (15, lid_y - 1)}, "K")
+    cv.part(rect(15, lid_y - 4, 16, lid_y - 3),
+            "A" if (tail % 2 == 0 and not asleep) else "a")
+    # the spark creature: glow halo + body + face; zips around while thinking
+    dx = (-2, 0, 2, 0)[busy % 4] if busy is not None else 0
+    dy = (0, 0, -1, -1)[tail % 4] if busy is None and not asleep else 0
+    body = {(x + dx, y + dy) for x, y in
+            rows({9: (13, 18), 10: (12, 19), 11: (12, 19), 12: (12, 19), 13: (13, 18)})}
+    halo = {(x + ox, y + oy) for x, y in body
+            for ox, oy in ((1, 0), (-1, 0), (0, 1), (0, -1))} - body
+    cv.dots(halo, "s2" if asleep else "s1")
+    cv.dots(body, "s3" if asleep else "s0")
+    ex, ey = 14 + dx, 10 + dy
+    look, tilt = gaze_shift(eyes)
+    if eyes in ("blink", "sleep"):
+        cv.dots({(ex, ey + 1), (ex + 3, ey + 1)}, "E")
+    elif eyes == "happy":
+        cv.dots({(ex - 1, ey + 1), (ex, ey), (ex + 1, ey + 1),
+                 (ex + 2, ey + 1), (ex + 3, ey), (ex + 4, ey + 1)}, "E")
+    else:
+        h = 3 if eyes == "wide" else 2
+        top = ey + min(tilt, 0)  # looking down squints instead of hitting the mouth
+        if tilt > 0:
+            top, h = ey + 1, 1
+        cv.dots({(ex + look, top + i) for i in range(h)}
+                | {(ex + 3 + look, top + i) for i in range(h)}, "E")
+    if mouth == "open":
+        cv.dots(rect(15 + dx, 12 + dy, 16 + dx, 13 + dy), "M")
+    elif not asleep:
+        cv.dots({(15 + dx, 12 + dy), (16 + dx, 12 + dy)}, "m")
+    return finish_overlays(cv, sound, zzz)
+
+
+# ---------- Agent Floppy: a secret-agent floppy disk with shades ----------
+def compose_floppy(eyes: str = "open", mouth: str = "closed", tail: int = 0,
+                   hat_lift: int = 0, busy: int | None = None, sound: int = 0,
+                   zzz: int = 0) -> Grid:
+    cv = Canvas()
+    # legs and shiny shoes
+    cv.dots({(11, 28), (20, 28)}, "K")
+    cv.part(rect(9, 29, 12, 30) | rect(19, 29, 22, 30), "E")
+    cv.dots({(10, 29), (20, 29)}, "h")
+    # arms with white gloves; right hand goes to the earpiece while listening
+    cv.dots({(5, 19), (4, 20), (4, 21)}, "K")
+    cv.part(rect(2, 22, 4, 23), "W")
+    if sound:
+        cv.dots({(26, 20), (27, 19)}, "K")
+        cv.part(rect(27, 16, 29, 18), "W")
+    else:
+        cv.dots({(26, 19), (27, 20), (27, 21)}, "K")
+        cv.part(rect(27, 22, 29, 23), "W")
+    # disk body with the clipped corner and write-protect notch
+    cv.part(rows({3: (6, 23), 4: (6, 24)} | {y: (6, 25) for y in range(5, 28)}), "N")
+    cv.dots({(7, 26), (8, 26)}, "n")
+    # metal shutter slides open while thinking, showing the magnetic disk
+    cv.dots(rect(12, 4, 19, 9), "U")
+    sx = (0, -3, -5, -3)[busy % 4] if busy is not None else 0
+    cv.part(rect(11 + sx, 3, 20 + sx, 10), "V")
+    cv.dots(rect(17 + sx, 4, 18 + sx, 9), "N")
+    # paper label with an orange stripe
+    cv.part(rect(8, 13, 23, 26), "W")
+    cv.dots(rect(8, 13, 23, 14), "B")
+    cv.dots({(9, 21), (10, 21), (21, 21), (22, 21)}, "P")
+    # earpiece with a coiled wire; its LED blinks while listening
+    cv.part({(26, 13), (27, 13), (27, 14)}, "V")
+    cv.dots({(26, 15), (27, 16), (26, 17)}, "V")
+    if sound and tail % 2 == 0:
+        cv.dots({(27, 13)}, "A")
+    # shades: pushed up when happy, slipping down when asleep
+    lens_y = {"happy": 15, "sleep": 19}.get(eyes, 17)
+    if eyes == "happy":
+        cv.dots({(10, 19), (11, 18), (12, 19), (19, 19), (20, 18), (21, 19)}, "E")
+    if eyes == "sleep":
+        cv.dots({(10, 17), (11, 17), (12, 17), (19, 17), (20, 17), (21, 17)}, "E")
+    cv.dots(rect(9, lens_y, 14, lens_y + 2) | rect(17, lens_y, 22, lens_y + 2)
+            | {(15, lens_y), (16, lens_y)}, "E")
+    if eyes != "sleep":  # agents don't blink: a glint sweeps across the lenses
+        gx = 10 + (tail % 4)
+        cv.dots({(gx, lens_y), (gx + 8, lens_y)}, "h")
+    if mouth == "open":
+        cv.dots(rect(14, 22, 17, 23), "M")
+        cv.dots({(15, 23), (16, 23)}, "T")
+    else:  # smirk
+        cv.dots({(14, 23), (15, 23), (16, 23), (17, 22)}, "K")
+    return finish_overlays(cv, sound, zzz)
+
+
+# ---------- Shellby: a snail whose shell is a retro CRT status screen ----------
