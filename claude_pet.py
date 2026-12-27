@@ -1326,3 +1326,219 @@ class ClaudePet:
         if not self.speak_var.get():
             self.stop_speaking()
 
+    def copy_reply(self) -> None:
+        if self.last_reply:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.last_reply)
+            self.flash_copy()
+
+    # ---------- pet motion ----------
+    def start_hop(self, duration: float, height: float) -> None:
+        self.hop = (time.perf_counter(), duration, height)
+
+    def start_shake(self, duration: float = 0.45) -> None:
+        self.shake = (time.perf_counter(), duration)
+
+    def pose(self, now: float) -> dict:
+        """Pick the sprite pose for the current state."""
+        f = int((now - self.t0) * SPRITE_FPS)
+        tail = (0, 1, 2, 1)[(f // 6) % 4]
+        if self.drag_start and self.moved:  # picked up: startled
+            return dict(eyes="wide", tail=(f // 3) % 4)
+        if self.drop_hover:  # something is being dragged over: ears up
+            return dict(eyes="wide", tail=(f // 3) % 4, hat_lift=1)
+        if self.listening:
+            return dict(eyes="wide", tail=tail, sound=1 + (f // 6) % 2)
+        if self.busy and self.stream_view:  # answer is streaming in
+            return dict(eyes=self.gaze(now), tail=tail,
+                        mouth="open" if (f // 3) % 2 else "closed")
+        if self.busy:
+            return dict(eyes="right", tail=(f // 4) % 4, busy=(f // 6) % 4)
+        if self.is_speaking():
+            return dict(eyes=self.gaze(now), tail=tail,
+                        mouth="open" if (f // 3) % 2 else "closed")
+        if self.cc_waiting:  # Claude Code needs permission: wave, "!"
+            return dict(eyes=("wide", "up")[(f // 8) % 2], tail=(f // 3) % 4,
+                        hat_lift=(f // 4) % 2, mark="alert", mark_f=(f // 5) % 2)
+        if time.time() < self.worried_until:
+            return dict(eyes=("down_left", "down_right")[(f // 12) % 2], tail=0,
+                        mark="sweat")
+        if time.time() < self.happy_until:
+            if time.time() < self.sparkle_until:
+                return dict(eyes="happy", tail=tail, hat_lift=1, mark="sparkle",
+                            mark_f=(f // 4) % 2)
+            return dict(eyes="happy", tail=tail, hat_lift=1)
+        if self.walk:
+            state = self.walk_state()
+            side = "left" if self.walk["dir"] < 0 else "right"  # faces where it goes
+            if state == "fall":
+                return dict(eyes="wide", tail=(f // 3) % 4, facing=side)
+            if state == "move":
+                return dict(eyes=side, tail=(f // 3) % 4, facing=side)
+            # pausing: looks around, still turned the way it was heading
+            return dict(eyes=self.gaze(now), tail=tail, facing=side)
+        if self.cc_running:  # a Claude Code session is working: pondering
+            return dict(eyes=("up_right", "up", "up_left", "up")[(f // 25) % 4],
+                        tail=tail, mark="think", mark_f=(f // 8) % 4)
+        if self.sleeping():
+            return dict(eyes="sleep", tail=0, zzz=(f // 10) % 3)
+        if now < self.blink_until:
+            return dict(eyes="blink", tail=tail)
+        return dict(eyes=self.gaze(now), tail=tail,
+                    hat_lift=int(now < self.hat_tip_until))
+
+    def gaze(self, now: float) -> str:
+        """Eye direction toward the mouse pointer (8 ways, or "open").
+
+        Looks straight ahead when the pointer is on the face or has been
+        still for a few seconds, so the pet doesn't stare forever.
+        """
+        try:
+            px, py = self.root.winfo_pointerxy()
+        except tk.TclError:
+            return "open"
+        if (px, py) != self.pointer:
+            self.pointer, self.pointer_moved = (px, py), now
+        want = "open"
+        if now - self.pointer_moved < GAZE_HOLD_SECONDS:
+            hx = self.root.winfo_rootx() + SWAY_ROOM + SIZE * ZOOM / 2
+            hy = self.root.winfo_rooty() + HOP_ROOM + 13 * ZOOM
+            dx, dy = px - hx, py - hy
+            dist = math.hypot(dx, dy)
+            if dist > GAZE_DEADZONE * ZOOM:
+                lean = dist * 0.38  # sin(22.5 deg): splits the circle in 8
+                vert = "up" if dy < -lean else "down" if dy > lean else ""
+                side = "left" if dx < -lean else "right" if dx > lean else ""
+                want = "_".join(n for n in (vert, side) if n)
+        if want != self.gaze_next[0]:
+            self.gaze_next = (want, now)
+        elif want != self.gaze_now and now - self.gaze_next[1] > 0.06:
+            self.gaze_now = want
+        return self.gaze_now
+
+    def sleeping(self) -> bool:
+        return (not self.busy and not self.listening and not self.cc_running
+                and not self.cc_waiting
+                and time.time() - self.last_active > SLEEP_AFTER_SECONDS)
+
+    def offsets(self, now: float) -> tuple[float, float, float]:
+        """(x, y, lift) in screen px: breathing, hops, shake and drag sway."""
+        t = now - self.t0
+        if self.busy:
+            bob = 0.6 * ZOOM * (0.5 - 0.5 * math.cos(t * 2 * math.pi / 0.7))
+        elif self.walk:
+            bob = 0.0
+        elif self.sleeping():
+            bob = 1.0 * ZOOM * (0.5 - 0.5 * math.cos(t * 2 * math.pi / 4.0))
+        elif self.is_speaking():
+            bob = 0.5 * ZOOM * abs(math.sin(t * 9))
+        else:
+            bob = 0.5 * ZOOM * (0.5 - 0.5 * math.cos(t * 2 * math.pi / 2.6))
+        lift = 0.0
+        if self.hop:
+            start, dur, height = self.hop
+            p = (now - start) / dur
+            if p >= 1:
+                self.hop = None
+            else:
+                lift = height * 4 * p * (1 - p)
+        if self.walk and self.walk_state() == "move":
+            lift += 1.3 * ZOOM * abs(math.sin(t * math.pi * WALK_STEP_HZ))
+        x = self.sway
+        if self.shake:
+            start, dur = self.shake
+            p = (now - start) / dur
+            if p >= 1:
+                self.shake = None
+            else:
+                x += math.sin(p * 30) * 1.2 * ZOOM * (1 - p)
+        return x, bob, lift
+
+    def draw_pet(self, now: float) -> None:
+        character = self.character_var.get()
+        image = self.sprites.get(character=character, **self.pose(now))
+        dx, bob, lift = self.offsets(now)
+        x = round(SWAY_ROOM + dx)
+        y = round(HOP_ROOM + bob - lift)
+        if character not in self.feet_cache:
+            self.feet_cache[character] = feet_of(character)
+        feet, c0, c1 = self.feet_cache[character]
+        # shadow shrinks while the pet is in the air
+        shrink = 1 - min(lift / (6 * ZOOM), 1) * 0.45
+        half = (c1 - c0 + 1) * ZOOM * 0.42 * shrink
+        cx = SWAY_ROOM + (c0 + c1 + 1) * ZOOM / 2
+        sy = HOP_ROOM + (feet + 1) * ZOOM
+        shadow = (round(cx - half), round(sy - ZOOM * 0.6 * shrink),
+                  round(cx + half), round(sy + ZOOM * 0.8 * shrink))
+        badge = None
+        if self.unread and not self.busy:
+            r = 7 + 1.2 * math.sin((now - self.t0) * 5)
+            bx, by = PET_W - 12, HOP_ROOM + 4
+            badge = (round(bx - r), round(by - r), round(bx + r), round(by + r))
+        state = (id(image), x, y, shadow, badge)
+        if state == self.last_drawn:
+            return
+        self.last_drawn = state
+        c = self.canvas
+        c.itemconfigure(self.sprite_item, image=image)
+        c.coords(self.sprite_item, x, y)
+        c.coords(self.shadow_item, *shadow)
+        if badge:
+            c.coords(self.badge_item, *badge)
+            c.coords(self.badge_text, (badge[0] + badge[2]) / 2,
+                     (badge[1] + badge[3]) / 2)
+            c.itemconfigure(self.badge_item, state="normal")
+            c.itemconfigure(self.badge_text, state="normal")
+        else:
+            c.itemconfigure(self.badge_item, state="hidden")
+            c.itemconfigure(self.badge_text, state="hidden")
+
+    def tick(self) -> None:
+        """One animation frame: run queued events, then draw."""
+        try:
+            while not self.events.empty():
+                try:
+                    self.events.get_nowait()()
+                except Exception:  # noqa: BLE001 - the other queued events still run
+                    pass
+            now = time.perf_counter()
+            if now > self.next_blink:
+                self.blink_until = now + 0.14
+                self.next_blink = now + random.uniform(2.5, 6)
+                if random.random() < 0.25:  # sometimes a double blink
+                    self.next_blink = now + 0.35
+            if now > self.hat_tip_until and random.random() < 0.0004:
+                self.hat_tip_until = now + 0.6
+            # drag sway: spring toward the target, target eases back to rest
+            if self.cc_waiting and not self.drag_start and not self.walk:
+                self.sway_target = math.sin((now - self.t0) * 9) * 1.6 * ZOOM  # waving
+                if now > self.next_wave_hop:
+                    self.next_wave_hop = now + WAVE_HOP_SECONDS
+                    self.start_hop(0.36, 5 * ZOOM)
+            self.sway += (self.sway_target - self.sway) * 0.25
+            self.sway_target *= 0.85
+            if self.wake:  # the wake word rests while the mic or voice is busy
+                self.wake.pause(self.listening or self.finishing or self.is_speaking()
+                                or self.wake_session or self.cont is not None)
+            self.update_walk(now)
+            self.draw_pet(now)
+            self.update_ui(now)
+        except Exception:  # noqa: BLE001 - one bad frame must never stop the pet
+            pass
+        finally:
+            self.root.after(self.frame_ms(), self.tick)
+
+    def frame_ms(self) -> int:
+        """60 fps while things move, less when calm, to save CPU."""
+        active = (self.hop or self.shake or self.drag_start or self.busy or self.walk
+                  or self.cc_waiting
+                  or (self.hack_bars and self.fx.shown(self.hacks_win))
+                  or self.listening or abs(self.sway) > 0.05 or self.fx.jobs
+                  or self.reveal_shown < self.reveal_total or self.is_speaking()
+                  or self.ring.particles or self.glow.animating())
+        fast_timer(bool(active))
+        if active:
+            return TICK_MS
+        # Calm: breathing and eye moves are slow, a few frames a second do.
+        return IDLE_SLEEP_MS if self.sleeping() else IDLE_TICK_MS
+
