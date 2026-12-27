@@ -335,3 +335,177 @@ def scan(roots: list[Path] = ROOTS) -> list[dict]:
     return projects
 
 
+def load_index(force: bool = False) -> list[dict]:
+    try:
+        data = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+        if not force and time.time() - data.get("built", 0) < INDEX_MAX_AGE:
+            return data["projects"]
+    except (OSError, ValueError, KeyError):
+        pass
+    projects = scan()
+    try:
+        INDEX_FILE.write_text(json.dumps({"built": time.time(), "projects": projects}),
+                              encoding="utf-8")
+    except OSError:
+        pass
+    return projects
+
+
+# ---------- matching ----------
+def launch_query(prompt: str) -> str | None:
+    """The project description if this prompt asks to open a project.
+
+    "open ..." style requests and short "<name> project" lines count;
+    obvious non-projects (timers, websites, apps) stay normal chat.
+    """
+    text = prompt.strip().rstrip(".!?")
+    m = LAUNCH_RE.match(text) or BARE_RE.match(text)
+    if not m:
+        return None
+    what = m.group("what").strip()
+    return None if NOT_PROJECT.search(what) else what
+
+
+def score(query: str, project: dict, recent: dict[str, float]) -> float:
+    q = [w for w in words(query) if w not in STOPWORDS]
+    if not q:
+        return 0.0
+    name_words = words(project["name"])
+    name_c, q_c = compact(project["name"]), "".join(q)
+    s = 0.0
+    if q_c == name_c:
+        s += 20
+    elif len(q_c) >= 4 and (q_c in name_c or name_c in q_c):
+        s += 12
+    other = set(words(project["summary"] + " " + project["folder"] + " "
+                      + " ".join(project["tech"])))
+    for w in q:
+        if w in name_words:
+            s += 5
+        elif any(difflib.SequenceMatcher(None, w, n).ratio() >= 0.8 for n in name_words):
+            s += 3
+        if w in other:
+            s += 1.5
+    if s and project["path"] in recent:
+        s += 1  # tie-break toward projects you open a lot
+    return s
+
+
+def rank(query: str, projects: list[dict], recent: dict[str, float]) -> list[tuple[float, dict]]:
+    scored = [(score(query, p, recent), p) for p in projects]
+    return sorted((x for x in scored if x[0] > 0), key=lambda x: -x[0])
+
+
+def clear_winner(query: str, ranked: list[tuple[float, dict]]) -> dict | None:
+    """The project when the request is basically its name, so no model call.
+
+    Any extra describing word ("whatsapp *carpool* bot") means the request
+    is about meaning, not the name, and Haiku decides instead.
+    """
+    if not ranked:
+        return None
+    top, project = ranked[0]
+    second = ranked[1][0] if len(ranked) > 1 else 0
+    q = [w for w in words(query) if w not in STOPWORDS]
+    name_words, name_c = words(project["name"]), compact(project["name"])
+    covered = all(w in name_words or w in name_c or any(
+        difflib.SequenceMatcher(None, w, n).ratio() >= 0.8 for n in name_words)
+        for w in q)
+    return project if covered and top >= 12 and top >= 1.3 * second else None
+
+
+def catalog_line(i: int, p: dict) -> str:
+    summary = p["summary"][:90]
+    tech = ",".join(p["tech"][:5])
+    return f"{i} | {p['name']} | {p['folder']} | {summary} | {tech}"
+
+
+class Searcher:
+    """Similarity search over the project index with a tiny static model.
+
+    model2vec embeddings are a token lookup plus an average, so encoding the
+    whole index takes ~20 ms and a query well under 1 ms. The model loads
+    on first use and the matrix is rebuilt only when the index changes.
+    """
+
+    def __init__(self) -> None:
+        self.model = None
+        self.matrix = None
+        self.key: tuple = ()
+
+    def ready(self, projects: list[dict]) -> bool:
+        try:
+            import numpy as np
+            from model2vec import StaticModel
+        except ImportError:
+            return False
+        if self.model is None:
+            try:
+                if EMBED_MODEL.is_dir():
+                    self.model = StaticModel.from_pretrained(str(EMBED_MODEL))
+                else:
+                    self.model = StaticModel.from_pretrained(EMBED_MODEL_ID)
+                    self.model.save_pretrained(str(EMBED_MODEL))
+            except Exception:  # missing or broken model: words only
+                return False
+        key = tuple(p["path"] for p in projects)
+        if key != self.key:
+            docs = [f"{p['name']}. {p['summary']} {p['folder']} "
+                    f"{' '.join(p['tech'][:8])}" for p in projects]
+            m = self.model.encode(docs)
+            self.matrix = m / (np.linalg.norm(m, axis=1, keepdims=True) + 1e-9)
+            self.key = key
+        return True
+
+    def shortlist(self, query: str, projects: list[dict], recent: dict[str, float],
+                  k: int = SHORTLIST) -> list[dict]:
+        """The k projects closest to the query (embeddings + word matches)."""
+        lexical = [score(query, p, recent) for p in projects]
+        if self.ready(projects):
+            import numpy as np
+            v = self.model.encode([query])[0]
+            v = v / (np.linalg.norm(v) + 1e-9)
+            total = self.matrix @ v + LEXICAL_WEIGHT * np.array(lexical)
+            order = list(np.argsort(-total)[:k])
+        else:
+            order = sorted(range(len(projects)), key=lambda i: -lexical[i])[:k]
+        return [projects[i] for i in order]
+
+
+def pick_top3(claude: str, query: str, candidates: list[dict],
+              ask_fn: "Callable[[str, str], str | None] | None" = None) -> list[dict] | None:
+    """The model's best 3 of the shortlist, best first. None if the call failed.
+
+    Uses Claude Code (Haiku) unless `ask_fn(system, prompt)` is given, which
+    runs the same prompt on another provider.
+    """
+    catalog = "\n".join(catalog_line(i, p) for i, p in enumerate(candidates))
+    system = PICK_PROMPT.replace("{catalog}", catalog)
+    cmd = [claude, "-p", "--model", "haiku", "--effort", "low",
+           "--output-format", "json", "--tools", "", "--strict-mcp-config",
+           "--setting-sources", "", "--no-session-persistence",
+           "--system-prompt", system]
+    try:
+        if ask_fn:
+            reply = ask_fn(system, f"Request: {query}") or ""
+        else:
+            out = subprocess.run(cmd, input=f"Request: {query}", capture_output=True,
+                                 text=True, encoding="utf-8", errors="replace",
+                                 timeout=90, **osplat.popen_kwargs(),
+                                 cwd=Path.home(),
+                                 env={**os.environ, "CLAUDE_PET_CHILD": "1"})
+            reply = json.loads(out.stdout).get("result", "")
+        found = re.search(r"\{.*\}", reply, re.S)
+        ids = json.loads(found.group(0)).get("top", []) if found else None
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None
+    if not isinstance(ids, list):
+        return None
+    picked: list[dict] = []
+    for i in ids:
+        if isinstance(i, int) and 0 <= i < len(candidates) and candidates[i] not in picked:
+            picked.append(candidates[i])
+    return picked[:3]
+
+
+# ---------- launching ----------
