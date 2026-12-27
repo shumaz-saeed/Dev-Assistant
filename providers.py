@@ -439,3 +439,172 @@ class Run:
             return state["reply"], f"codex:{state['thread']}", None
         return None, None, state["error"] or stderr[-400:] or f"Codex exited {code}"
 
+    def antigravity(self) -> tuple[str | None, str | None, str | None]:
+        exe = find_agy()
+        if not exe:
+            return None, None, "Antigravity CLI is not installed."
+        conv = self.session.split(":", 1)[1] if self.session else None
+        attach = "".join(f"\nAttached file: {p}" for p in self.images + self.files)
+        text = (self.prompt if conv else f"{self.system}\n\n{self.prompt}") + attach
+        cmd = [exe, "-p", text, "--output-format", "stream-json",
+               "--print-timeout", f"{TIMEOUT_SECONDS}s"]
+        model = pick_agy_model(self.agy_models, self.effort)
+        if model:
+            cmd += ["--model", model]
+        if conv:
+            cmd += ["--conversation", conv]
+        if self.tools:  # like Codex's workspace-write: act, but in a sandbox
+            cmd += ["--dangerously-skip-permissions", "--sandbox"]
+        else:
+            cmd += ["--mode", "plan"]
+        state = {"reply": "", "step": None, "conv": conv, "error": "", "denied": False}
+
+        def handle(ev: dict) -> None:
+            kind = ev.get("event")
+            if kind == "init":
+                state["conv"] = ev.get("conversation_id") or state["conv"]
+            elif kind == "step_update":
+                step = ev.get("step_update", {})
+                if step.get("step_type") == "agent_response":
+                    if step.get("step_index") != state["step"]:  # new answer block
+                        state["step"], state["reply"] = step.get("step_index"), ""
+                    state["reply"] += step.get("text_delta", "")
+                    self.on_text(state["reply"])
+                elif step.get("state") == "ACTIVE" and step.get("step_type") not in (
+                        "user_input", None):
+                    self.on_tool(f"Using {step['step_type'].replace('_', ' ')}…")
+            elif kind == "result":
+                res = ev.get("result", {})
+                state["conv"] = res.get("conversation_id") or state["conv"]
+                if res.get("response"):
+                    state["reply"] = res["response"]
+                state["denied"] = bool(res.get("denied_actions"))
+                if res.get("status") not in (None, "SUCCESS"):
+                    state["error"] = f"Antigravity: {res.get('status')}"
+            elif kind == "error":
+                state["error"] = ev.get("message") or str(ev.get("error", "Antigravity error"))
+
+        code, stderr = self._stream_cli(cmd, None, handle)
+        usage.record("antigravity")
+        reply = state["reply"].strip()
+        if reply:
+            return reply, f"antigravity:{state['conv']}", None
+        if state["denied"]:
+            return None, None, ("Antigravity needed to run a tool. Ask again with "
+                                "\"/t \" in front to let it use tools.")
+        return None, None, state["error"] or stderr[-400:] or f"Antigravity exited {code}"
+
+    # --- APIs ---
+    def groq(self) -> tuple[str | None, str | None, str | None]:
+        key = get_key("groq")
+        if not key:
+            return None, None, "No Groq API key set."
+        if self.images:
+            return None, None, ("gpt-oss on Groq can't see images. Switch to Codex, "
+                                "Gemini or Claude Code for screenshots.")
+        session = self.session or new_session("groq")
+        history = load_chat(session)
+        prompt = self.prompt + ("\n\n" + _file_block(self.files) if self.files else "")
+        messages = ([{"role": "system", "content": self.system}]
+                    + [{"role": "assistant" if m["role"] == "model" else "user",
+                        "content": m["text"]} for m in history]
+                    + [{"role": "user", "content": prompt}])
+        if self.tools and self.pc_call:
+            return self._groq_tools(key, session, history, prompt, messages)
+        body = {"model": self.groq_model, "messages": messages, "stream": True,
+                "reasoning_effort": GROQ_EFFORT.get(self.effort, "low"),
+                "stream_options": {"include_usage": True}}
+        if self.web:
+            body["tools"] = [{"type": "browser_search"}]
+            self.on_tool("Searching the web…")
+        reply, tokens, headers = "", 0, {}
+        for attempt in range(2):
+            reply = ""
+            req = _request(f"{GROQ_URL}/chat/completions",
+                           {"Authorization": f"Bearer {key}"}, body)
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                    headers = resp.headers
+                    for ev in _sse(resp):
+                        used = ev.get("usage") or (ev.get("x_groq") or {}).get("usage")
+                        if used:
+                            tokens = used.get("total_tokens", 0)
+                            self.usage = {"in": used.get("prompt_tokens", 0),
+                                          "out": used.get("completion_tokens", 0),
+                                          "context": tokens, "window": 131_072}
+                        for ch in ev.get("choices", []):
+                            piece = (ch.get("delta") or {}).get("content") or ""
+                            if piece:
+                                reply += piece
+                                self.on_text(CITATION.sub("", reply))
+                break
+            except urllib.error.HTTPError as exc:
+                # Free tier: a few thousand tokens a minute. Wait once if it's short.
+                if exc.code != 429:
+                    return None, None, _http_error(exc)
+                wait = re.search(r"try again in ([\d.]+)s",
+                                 exc.read().decode("utf-8", "replace"))
+                if attempt or not wait or float(wait.group(1)) > 30:
+                    return None, None, ("Groq rate limit reached. Wait a minute, "
+                                        "or pick the gpt-oss-20b model.")
+                self.on_tool("Groq is busy, retrying…")
+                time.sleep(float(wait.group(1)) + 0.5)
+        reply = CITATION.sub("", reply)
+        try:  # requests-per-day allowance, for the usage meter
+            limit = int(headers.get("x-ratelimit-limit-requests") or 0)
+            left = int(headers.get("x-ratelimit-remaining-requests") or 0)
+        except (TypeError, ValueError):
+            limit = left = 0
+        usage.record("groq", tokens, limit=limit or None, remaining=left)
+        if not reply.strip():
+            return None, None, "Groq sent an empty reply."
+        save_chat(session, history + [{"role": "user", "text": prompt},
+                                      {"role": "model", "text": reply}])
+        return reply, session, None
+
+    def gemini_api(self) -> tuple[str | None, str | None, str | None]:
+        key = get_key("gemini")
+        if not key:
+            return None, None, "No Gemini API key set."
+        model = self.gemini_model or "gemini-2.5-flash"
+        session = self.session or new_session("gemini")
+        history = load_chat(session)
+        prompt = self.prompt + ("\n\n" + _file_block(self.files) if self.files else "")
+        if self.tools and self.pc_call:
+            return self._gemini_tools(key, model, session, history, prompt)
+        parts: list[dict] = [{"text": prompt}]
+        for img in self.images:
+            mime = mimetypes.guess_type(img)[0] or "image/png"
+            parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(
+                Path(img).read_bytes()).decode()}})
+        contents = ([{"role": m["role"], "parts": [{"text": m["text"]}]} for m in history]
+                    + [{"role": "user", "parts": parts}])
+        body: dict = {"contents": contents,
+                      "systemInstruction": {"parts": [{"text": self.system}]}}
+        if self.web:
+            body["tools"] = [{"google_search": {}}]
+            self.on_tool("Searching Google…")
+        req = _request(f"{GEMINI_URL}/models/{model}:streamGenerateContent?alt=sse",
+                       gemini_headers(key), body)
+        reply, tokens = "", 0
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            for ev in _sse(resp):
+                meta = ev.get("usageMetadata") or {}
+                tokens = meta.get("totalTokenCount", tokens)
+                if meta:
+                    out = (meta.get("candidatesTokenCount", 0)
+                           + meta.get("thoughtsTokenCount", 0))
+                    self.usage = {"in": meta.get("promptTokenCount", 0), "out": out,
+                                  "context": tokens, "window": 1_048_576}
+                for cand in ev.get("candidates", []):
+                    for part in (cand.get("content") or {}).get("parts", []):
+                        if part.get("text") and not part.get("thought"):
+                            reply += part["text"]
+                            self.on_text(reply)
+        usage.record("gemini", tokens)
+        if not reply.strip():
+            return None, None, "Gemini sent an empty reply."
+        save_chat(session, history + [{"role": "user", "text": prompt},
+                                      {"role": "model", "text": reply}])
+        return reply, session, None
+
