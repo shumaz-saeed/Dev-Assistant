@@ -901,3 +901,224 @@ class Computer:
             text = text[:OUTPUT_LIMIT] + f"\n…(cut, {len(text)} characters total)"
         return text, image
 
+    def _run(self, name: str, a: dict) -> tuple[str, Path | None]:
+        action = a.get("action", "")
+        if name == "open":
+            return open_target(str(a.get("target", ""))), None
+        if name == "windows":
+            if action == "list":
+                wins = list_windows()
+                return "\n".join(f"{w['title']} — {w['app']}" for w in wins) or "No windows.", None
+            win = find_window(str(a.get("title", "")))
+            if not win:
+                return f"No open window matches '{a.get('title')}'.", None
+            hwnd = win["hwnd"]
+            if action == "focus":
+                focus_window(hwnd)
+            elif not osplat.IS_WINDOWS:
+                if action == "minimize":
+                    osplat.minimize_native(hwnd)
+                else:
+                    raise OSError(f"{action} is limited on this Wayland session")
+            elif action == "close":
+                user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            else:
+                user32.ShowWindow(hwnd, {"minimize": 6, "maximize": 3, "restore": 9}[action])
+            done = {"focus": "Focused", "close": "Closed", "minimize": "Minimized",
+                    "maximize": "Maximized", "restore": "Restored"}[action]
+            return f"{done} “{win['title']}” ({win['app']})", None
+        if name == "keyboard":
+            if osplat.IS_WINDOWS:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+                own = pid.value == os.getpid()
+            else:
+                own = False
+            if own:
+                return ("The pet's own window has focus. Focus the target window "
+                        "first with `windows` focus."), None
+            if a.get("text"):
+                type_text(str(a["text"]))
+            if a.get("keys"):
+                press_keys(str(a["keys"]))
+            fg = find_window("")
+            where = f" in “{fg['title']}”" if fg else ""
+            return f"Done{where}.", None
+        if name == "mouse":
+            x, y = a.get("x"), a.get("y")
+            if x is not None and y is not None:
+                x, y = int(x) * self.scale, int(y) * self.scale
+            mouse(action, x, y, int(a.get("amount") or 0))
+            return "Done.", None
+        if name == "screen":
+            if action == "screenshot":
+                path, w, h = self.screenshot()
+                return (f"Screenshot of the main screen, {w}x{h} pixels (use these "
+                        f"coordinates with the mouse tool): {path}"), path
+            win = find_window(str(a.get("title", "")))
+            if not win:
+                return f"No open window matches '{a.get('title')}'.", None
+            return f"Window “{win['title']}” ({win['app']}):\n" + read_screen_text(win["hwnd"]), None
+        if name == "media":
+            if not osplat.IS_WINDOWS:
+                if action == "set_volume":
+                    return osplat.set_volume(level=max(0, min(100, int(a.get("level") or 0)))), None
+                if action == "mute":
+                    return osplat.set_volume(mute=True), None
+                if action == "volume_up":
+                    return osplat.set_volume(delta=5), None
+                if action == "volume_down":
+                    return osplat.set_volume(delta=-5), None
+                return osplat.media_action(action), None
+            keys = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "mute": 0xAD,
+                    "volume_up": 0xAF, "volume_down": 0xAE}
+            if action == "set_volume":
+                level = max(0, min(100, int(a.get("level") or 0)))
+                seq = [0xAE] * 50 + [0xAF] * round(level / 2)  # each step is 2%
+                for vk in seq:
+                    _send([_key(vk, flags=1), _key(vk, flags=3)])
+                return f"Volume set to about {level}%.", None
+            steps = 5 if action.startswith("volume") else 1
+            for _ in range(steps):
+                _send([_key(keys[action], flags=1), _key(keys[action], flags=3)])
+            return f"Done: {action.replace('_', ' ')}.", None
+        if name == "system":
+            if action == "info":
+                return system_info(), None
+            if action == "processes":
+                return processes(), None
+            if action == "kill":
+                target = str(a.get("name", "")).strip()
+                if osplat.IS_WINDOWS:
+                    exe = target if target.lower().endswith(".exe") else target + ".exe"
+                    out = subprocess.run(["taskkill", "/im", exe, "/f"], capture_output=True,
+                                         text=True, errors="replace", **osplat.popen_kwargs())
+                    return (out.stdout + out.stderr).strip(), None
+                out = subprocess.run(["pkill", "-TERM", "-x", target], capture_output=True,
+                                     text=True, errors="replace")
+                return (out.stdout + out.stderr).strip() or f"Asked {target} to quit.", None
+            if action == "brightness":
+                level = max(0, min(100, int(a.get("level") or 50)))
+                if not osplat.IS_WINDOWS:
+                    bright = shutil.which("brightnessctl")
+                    if not bright:
+                        raise OSError("brightnessctl is not installed")
+                    subprocess.run([bright, "set", f"{level}%"], capture_output=True, timeout=5)
+                    return f"Brightness {level}%", None
+                return powershell("(Get-CimInstance -Namespace root/WMI -ClassName "
+                                  "WmiMonitorBrightnessMethods).WmiSetBrightness(1,"
+                                  f"{level}) | Out-Null; 'Brightness {level}%'", 20), None
+            if action == "lock":
+                if osplat.IS_WINDOWS:
+                    user32.LockWorkStation()
+                elif shutil.which("loginctl"):
+                    subprocess.run(["loginctl", "lock-session"], capture_output=True, timeout=5)
+                else:
+                    raise OSError("No lock command found")
+                return "Locked.", None
+            if osplat.IS_WINDOWS:
+                cmds = {"sleep": ["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"],
+                        "shutdown": ["shutdown", "/s", "/t", "60"],
+                        "restart": ["shutdown", "/r", "/t", "60"],
+                        "cancel_shutdown": ["shutdown", "/a"]}
+            else:
+                cmds = {"sleep": ["systemctl", "suspend"],
+                        "shutdown": ["shutdown", "-h", "+1"],
+                        "restart": ["shutdown", "-r", "+1"],
+                        "cancel_shutdown": ["shutdown", "-c"]}
+            subprocess.Popen(cmds[action], **osplat.popen_kwargs())
+            return {"shutdown": "Shutting down in 60 s (say cancel to stop it).",
+                    "restart": "Restarting in 60 s (say cancel to stop it).",
+                    "sleep": "Going to sleep.", "cancel_shutdown": "Cancelled."}[action], None
+        if name == "clipboard":
+            if not osplat.IS_WINDOWS:
+                if action == "set":
+                    osplat.clipboard_set(str(a.get("text", "")))
+                    return "Copied.", None
+                text = osplat.clipboard_get()
+                return text or "(clipboard empty or unavailable)", None
+            if action == "set":
+                subprocess.run(["clip"], input=str(a.get("text", "")).encode("utf-16-le"),
+                               **osplat.popen_kwargs())
+                return "Copied.", None
+            return powershell("Get-Clipboard -Raw", 15), None
+        if name == "files":
+            path = os.path.expanduser(str(a.get("path", "")))
+            if action == "find":
+                return find_files(str(a.get("query", "")), path), None
+            if action == "list":
+                return list_folder(path or "home"), None
+            if action == "read":
+                return Path(path).read_text(encoding="utf-8", errors="replace"), None
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(str(a.get("content", "")), encoding="utf-8")
+            return f"Wrote {path}", None
+        if name == "run_command":
+            return powershell(str(a.get("command", ""))), None
+        if name == "web_page":
+            return web_page(str(a.get("url", ""))), None
+        if name == "reminder":
+            return self.pet(name, a), None
+        if name == "wait":
+            seconds = max(0.0, min(15.0, float(a.get("seconds") or 1)))
+            if CANCEL.wait(seconds):
+                return "Stopped by the user.", None
+            return f"Waited {seconds:g} s.", None
+        return f"Unknown tool {name}.", None
+
+    def screenshot(self) -> tuple[Path, int, int]:
+        """Main screen, shrunk by a whole factor to about SHOT_MAX_W wide."""
+        from snip import KEEP_SHOTS, grab, png_bytes  # local: needs no Tk
+        if osplat.IS_WINDOWS:
+            w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        else:
+            _x, _y, w, h = osplat.virtual_screen()
+        k = max(1, -(-w // SHOT_MAX_W))
+        raw = grab(0, 0, w, h)
+        if k > 1:  # keep every k-th pixel of every k-th row
+            sw, sh = w // k, h // k
+            rows = (raw[r * k * w * 4:(r * k * w + sw * k) * 4] for r in range(sh))
+            out = bytearray(sw * sh * 4)
+            for i, row in enumerate(rows):
+                line = bytearray(sw * 4)
+                for c in range(4):
+                    line[c::4] = row[c::4 * k]
+                out[i * sw * 4:(i + 1) * sw * 4] = line
+            raw, w, h = bytes(out), sw, sh
+        self.scale = k
+        SHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        path = SHOTS_DIR / time.strftime("pc-%Y%m%d-%H%M%S.png")
+        path.write_bytes(png_bytes(raw, w, h))
+        for old in sorted(SHOTS_DIR.glob("pc-*.png"))[:-KEEP_SHOTS]:
+            try:
+                old.unlink()  # the pet's own temp screenshots, not user files
+            except OSError:
+                pass
+        return path, w, h
+
+
+# ---------- bridge: lets pet_mcp.py (run by Claude Code) reach the pet ----------
+def serve(computer: Computer) -> tuple[int, str]:
+    """Answer tool calls on 127.0.0.1. Returns (port, token).
+
+    One JSON line in: {"token", "name", "args"}; one JSON line out:
+    {"text", "image"} with the image as base64 PNG (or null).
+    """
+    token = secrets.token_hex(16)
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self) -> None:
+            try:
+                req = json.loads(self.rfile.readline())
+            except ValueError:
+                return
+            if not secrets.compare_digest(str(req.get("token", "")), token):
+                return
+            text, image = computer.call(str(req.get("name", "")), req.get("args") or {})
+            data = base64.b64encode(image.read_bytes()).decode() if image else None
+            self.wfile.write(json.dumps({"text": text, "image": data}).encode() + b"\n")
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1], token
