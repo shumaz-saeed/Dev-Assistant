@@ -736,3 +736,168 @@ def system_info() -> str:
     return "\n".join(lines)
 
 
+def processes() -> str:
+    if not osplat.IS_WINDOWS:
+        out = subprocess.run(["ps", "-eo", "rss=,comm=", "--sort=-rss"],
+                             capture_output=True, text=True, errors="replace")
+        lines = []
+        for line in out.stdout.splitlines()[:25]:
+            parts = line.split(None, 1)
+            if len(parts) == 2:
+                lines.append(f"{parts[1]}: {int(parts[0]) / 1024:.0f} MB")
+        return "\n".join(lines) or "(no processes)"
+    out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                         text=True, errors="replace", **osplat.popen_kwargs())
+    mem: dict[str, int] = {}
+    for line in out.stdout.splitlines():
+        cols = [c.strip('"') for c in line.split('","')]
+        if len(cols) >= 5:
+            kb = int(re.sub(r"\D", "", cols[4]) or 0)
+            mem[cols[0]] = mem.get(cols[0], 0) + kb
+    top = sorted(mem.items(), key=lambda kv: -kv[1])[:25]
+    return "\n".join(f"{n}: {kb / 1024:.0f} MB" for n, kb in top)
+
+
+# ---------- files / web ----------
+def find_files(query: str, folder: str = "", limit: int = 30) -> str:
+    root = Path(os.path.expanduser(folder)) if folder else Path.home()
+    pattern = query if any(c in query for c in "*?") else f"*{query}*"
+    rx = re.compile(re.escape(pattern).replace(r"\*", ".*").replace(r"\?", "."), re.I)
+    hits, deadline = [], time.time() + 8
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for name in filenames + dirnames:
+            if rx.fullmatch(name):
+                hits.append(os.path.join(dirpath, name))
+                if len(hits) >= limit:
+                    return "\n".join(hits)
+        if time.time() > deadline:
+            hits.append("(search stopped after 8 s)")
+            break
+    return "\n".join(hits) or f"No files matching '{query}' under {root}"
+
+
+def list_folder(path: str) -> str:
+    if path.lower() in FOLDERS:
+        p = Path.home() / FOLDERS[path.lower()]
+    else:
+        p = Path(os.path.expanduser(path))
+    items = sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+    return "\n".join(f"{'[dir] ' if x.is_dir() else ''}{x.name}" for x in items[:200])
+
+
+def web_page(url: str) -> str:
+    if not re.match(r"^https?://", url):
+        url = "https://" + url
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 claude-pet"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        raw = resp.read(2_000_000).decode(resp.headers.get_content_charset() or "utf-8",
+                                          "replace")
+    raw = re.sub(r"(?is)<(script|style|noscript|svg)[^>]*>.*?</\1>", " ", raw)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", raw))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def read_screen_text(hwnd: int) -> str:
+    """Names and values of a window's UI elements via UI Automation."""
+    if not osplat.IS_WINDOWS:
+        title, app, _ = osplat.foreground_app()
+        return (f"(Wayland/Linux cannot read window controls the way Windows UI "
+                f"Automation can. Focused window: {title or '?'} ({app or '?'}). "
+                f"Use a screenshot with Gemini or Claude if you need to see the screen.)")
+    script = f"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]{hwnd})
+$all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants,
+                     [System.Windows.Automation.Condition]::TrueCondition)
+$seen = @{{}}; $n = 0
+foreach ($e in $all) {{
+  if ($n -ge 1500) {{ break }}; $n++
+  try {{
+    $name = $e.Current.Name
+    $type = $e.Current.ControlType.ProgrammaticName -replace 'ControlType\\.', ''
+    $val = ''
+    $vp = $null
+    if ($e.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) {{
+      $val = $vp.Current.Value }}
+    $line = (($type + ': ' + $name + $(if ($val) {{ ' = ' + $val }} else {{ '' }})) -replace '\\s+', ' ').Trim()
+    if (($name -or $val) -and -not $seen.ContainsKey($line)) {{ $seen[$line] = 1; $line }}
+  }} catch {{}}
+}}
+"""
+    return powershell(script, 30)
+
+
+# ---------- the dispatcher ----------
+class Computer:
+    """Runs tool calls with the risk check. Shared by every provider.
+
+    confirm(summary) -> bool asks the user (blocking, any thread).
+    pet(name, args) -> str handles pet-side tools (reminders, tasks).
+    mode(): "trust", "ask" (the pet's default) or "off". blocked() applies in every mode.
+    on_action(summary): optional, for the pet's "thinking" caption.
+    """
+
+    def __init__(self, confirm: Callable[[str], bool],
+                 pet: Callable[[str, dict], str],
+                 mode: Callable[[], str] = lambda: "trust",
+                 on_action: Callable[[str], None] | None = None) -> None:
+        self.confirm = confirm
+        self.pet = pet
+        self.mode = mode
+        self.on_action = on_action
+        self.allowed: set[str] = set()  # "Always" answers, for this pet run
+        self.scale = 1  # screen pixels per pixel of the last screenshot
+
+    def specs(self, vision: bool = True) -> list[dict]:
+        if self.mode() == "off":
+            return []
+        if vision:
+            return SPECS
+        out = []
+        for s in SPECS:  # models that can't see: no screenshot option
+            if s["name"] == "screen":
+                s = json.loads(json.dumps(s))
+                s["parameters"]["properties"]["action"]["enum"] = ["read_text"]
+                s["description"] = "read_text: the text and controls of a window."
+            out.append(s)
+        return out
+
+    def call(self, name: str, args: dict | None) -> tuple[str, Path | None]:
+        """Run one tool. Returns (text for the model, image path or None)."""
+        args = dict(args or {})
+        if name not in NAMES:
+            return f"Unknown tool {name}.", None
+        mode = self.mode()
+        if mode == "off":
+            return "Computer control is turned off in the pet's menu.", None
+        if CANCEL.is_set():
+            return "The user stopped this task. Do nothing more.", None
+        summary = describe(name, args)
+        point = None
+        if name == "mouse" and args.get("x") is not None and args.get("y") is not None:
+            point = (int(args["x"]) * self.scale, int(args["y"]) * self.scale)
+        why = blocked(name, args, point)
+        if why:
+            if self.on_action:
+                self.on_action("Refused: that would delete")
+            return why, None
+        key = f"{name}.{args.get('action', '')}"
+        if (mode != "trust" and risk(name, args) == "ask" and key not in self.allowed):
+            answer = self.confirm(summary)
+            if answer == "always":
+                self.allowed.add(key)
+            elif not answer:
+                return "The user declined this action. Don't retry it.", None
+        if self.on_action:
+            self.on_action(summary)
+        try:
+            text, image = self._run(name, args)
+        except subprocess.TimeoutExpired:
+            return "That took too long and was stopped.", None
+        except Exception as exc:  # report, don't crash the model's turn
+            return f"Error: {exc}", None
+        if len(text) > OUTPUT_LIMIT:
+            text = text[:OUTPUT_LIMIT] + f"\n…(cut, {len(text)} characters total)"
+        return text, image
+
