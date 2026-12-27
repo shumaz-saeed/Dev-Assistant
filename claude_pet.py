@@ -660,3 +660,259 @@ class ClaudePet:
             value=character if character in CHARACTERS else DEFAULT_CHARACTER)
         self.computer_var = tk.StringVar(value=self.computer_mode)
 
+        left, top, right, bottom = work_area()
+        x = self.state.get("x", right - PET_W - 40)
+        y = self.state.get("y", bottom - PET_H - 60)
+        x = min(max(x, left), right - PET_W)
+        y = min(max(y, top), bottom - PET_H)
+        self.root.geometry(f"{PET_W}x{PET_H}+{x}+{y}")
+
+        self.canvas = tk.Canvas(self.root, width=PET_W, height=PET_H,
+                                bg=pet_bg, highlightthickness=0)
+        self.canvas.pack()
+        self.sprites = SpriteCache(
+            pet_bg, scale=ZOOM, rim_px=max(1, round(DPI_SCALE)),
+            rim=RIM if self.state.get("rim", True) else None)
+        self.shadow_item = self.canvas.create_oval(0, 0, 0, 0, fill=SHADOW,
+                                                   outline="")
+        self.sprite_item = self.canvas.create_image(0, 0, anchor="nw")
+        self.badge_item = self.canvas.create_oval(0, 0, 0, 0, fill=RED,
+                                                  outline="", state="hidden")
+        self.badge_text = self.canvas.create_text(
+            0, 0, text="!", fill="white", font=(family, 9, "bold"), state="hidden")
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        self.canvas.bind("<Button-3>", self.show_menu)
+        self.canvas.bind("<Enter>", lambda _e: self.hover_enter())
+        self.canvas.bind("<Leave>", lambda _e: self.hover_leave())
+
+        self.build_menu()
+        self.build_bar()
+        self.build_drop()
+        self.build_hover()
+        self.build_bubble()
+        self.build_history()
+        self.build_tasks()
+        self.build_hacks()
+        self.build_hack_badge()
+        self.build_focus()
+        self.root.after(TASK_POLL_MS, self.task_poll)
+        self.root.after(1000, self.hack_poll)
+        self.cc_offset = self.cc_start_offset()
+        self.cc_queue: list[dict] = []
+        self.cc_last_stop: dict[str, float] = {}
+        self.root.after(CC_POLL_MS, self.cc_poll)
+        # Claude Code session watcher (transcripts) and permission ping
+        self.watching = self.watch_var.get()  # plain copy for the worker thread
+        self.cc_running: list[dict] = []  # sessions with a turn in progress
+        self.cc_writes: dict[str, float] = {}  # session: last transcript write
+        self.cc_waiting: dict[str, dict] = {}  # session: permission prompt
+        self.cc_pids: dict[str, list] = {}  # session: hook's process chain
+        self.celebrated: dict[str, float] = {}
+        self.worried_until = 0.0
+        self.sparkle_until = 0.0
+        self.next_wave_hop = 0.0
+        threading.Thread(target=self.watch_loop, daemon=True).start()
+        # usage meter: ring on hover, panel, warnings near a limit
+        self.usage: dict = {}
+        self.usage_warned: list[str] = list(self.state.get("usage_warned", []))
+        self.usage_now = threading.Event()  # wakes the usage thread early
+        self.usage_ring = FocusRing(self.root, TRANSPARENT, round(SPRITE_PX * 0.64),
+                                    max(2, round(2 * DPI_SCALE)),
+                                    (self.font[0], 8, "bold"), PANEL_BG, PANEL_FG)
+        self.usage_ring.bind_click(self.show_usage)
+        self.place_ring()
+        threading.Thread(target=self.usage_loop, daemon=True).start()
+        # wake word ("Hey Bob")
+        self.wake: "wake.WakeWord | None" = None
+        self.wake_session = False  # the current mic use came from the wake word
+        self.wake_job: str | None = None
+        self.root.after(4000, self.start_wake)
+        self.build_attach_chip()
+        self.enable_drops()
+        self.root.after(1500, self.check_link)
+        self.root.after(15_000, self.brief_poll)
+        self.root.after(20_000, lambda: threading.Thread(
+            target=self.warm_projects, daemon=True).start())
+        self.start_hotkeys()
+        if osplat.IS_LINUX:
+            try:
+                import pet_hook
+                pet_hook.install_hooks()
+            except Exception:  # noqa: BLE001 - Claude settings may be missing
+                pass
+        # Whisper is not preloaded: it loads when the ask box opens or the mic
+        # starts, and unloads after 10 idle minutes (see free_idle_memory).
+        self.memory_trimmed = self.startup_trimmed = False
+        self.root.after(MEMORY_POLL_MS, self.free_idle_memory)
+        self.tick()
+        self.keep_on_top()
+        self.start_hop(0.5, 4 * ZOOM)  # little hello on startup
+        self.root.after(1200, self.drop_to_floor)
+
+    def post(self, fn: Callable[[], None]) -> None:
+        """Run fn on the Tk thread (safe to call from worker threads)."""
+        self.events.put(fn)
+
+    def popup(self) -> tuple[tk.Toplevel, tk.Frame]:
+        """Borderless always-on-top window with Win11 rounded corners."""
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=PANEL_BG)
+        win.withdraw()
+        round_corners(win, BORDER)
+        inner = tk.Frame(win, bg=PANEL_BG)
+        inner.pack(fill="both", expand=True)
+        return win, inner
+
+    def icon_button(self, parent: tk.Widget, text: str,
+                    action: Callable[[], None], font: tuple | None = None,
+                    fg: str = MUTED, hover_fg: str = PANEL_FG,
+                    **pack: object) -> tk.Label:
+        """Flat label button with a hover highlight."""
+        label = tk.Label(parent, text=text, bg=parent["bg"], fg=fg,
+                         font=font or self.font_small, cursor="hand2",
+                         padx=6, pady=2)
+        label.pack(**pack)
+        label.bind("<Enter>", lambda _e: label.configure(fg=hover_fg, bg=HOVER_BG))
+        label.bind("<Leave>", lambda _e: label.configure(fg=fg, bg=parent["bg"]))
+        label.bind("<Button-1>", lambda _e: action())
+        return label
+
+    # ---------- menu ----------
+    def build_menu(self) -> None:
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="Ask", accelerator="Ctrl+Alt+Space",
+                              command=self.toggle_bar)
+        self.menu.add_command(label="Talk", accelerator="Ctrl+Alt+V",
+                              command=self.talk)
+        self.menu.add_command(label="Screenshot ask", accelerator="Ctrl+Alt+S",
+                              command=self.snip)
+        self.cont_var = tk.BooleanVar(value=False)
+        self.menu.add_checkbutton(label="Continuous voice (talk to stop)",
+                                  accelerator="Ctrl+Alt+L", variable=self.cont_var,
+                                  command=self.on_cont_toggle)
+        self.menu.add_command(label="Tasks", command=self.toggle_tasks)
+        project_menu = tk.Menu(self.menu, tearoff=0)
+        project_menu.add_command(label="Rescan projects", command=self.rescan_projects)
+        project_menu.add_separator()
+        for label, value in (("Editor: auto (the one running)", "auto"),
+                             ("Editor: VS Code", "stable"),
+                             ("Editor: VS Code Insiders", "insiders")):
+            project_menu.add_radiobutton(
+                label=label, value=value, variable=self.editor_var,
+                command=lambda: self.save_flag("editor", self.editor_var))
+        self.menu.add_cascade(label="Projects", menu=project_menu)
+        self.menu.add_command(label="News briefing now",
+                              command=lambda: self.start_briefing())
+        self.menu.add_command(label=self.focus_menu_label(),
+                              command=self.focus_menu)
+        self.focus_menu_index = self.menu.index("end")
+        lengths = tk.Menu(self.menu, tearoff=0)
+        for minutes in FOCUS_CHOICES:
+            lengths.add_radiobutton(label=f"{minutes} min", value=minutes,
+                                    variable=self.focus_min_var,
+                                    command=lambda: self.set_focus_minutes(
+                                        self.focus_min_var.get()))
+        lengths.add_separator()
+        lengths.add_command(label="Custom…", command=self.custom_focus_minutes)
+        self.menu.add_cascade(label="Focus length", menu=lengths)
+        self.menu.add_command(label="Hackathons", command=self.toggle_hacks)
+        self.menu.add_command(label="Hackathon mode off",
+                              command=lambda: self.set_hack_mode(None))
+        self.menu.add_command(label="Chat history", command=self.toggle_history)
+        self.menu.add_command(label="New chat", command=self.new_chat)
+        self.menu.add_command(label="Compact chat (fewer tokens)",
+                              command=self.compact_chat)
+        self.menu.add_command(label="Copy last reply", command=self.copy_reply)
+        self.menu.add_separator()
+        self.menu.add_cascade(label="Effort", menu=self.effort_menu())
+        self.model_menu = tk.Menu(self.menu, tearoff=0, postcommand=self.fill_model_menu)
+        self.menu.add_cascade(label="Model", menu=self.model_menu)
+        characters = tk.Menu(self.menu, tearoff=0)
+        for name in CHARACTERS:
+            characters.add_radiobutton(label=name, value=name,
+                                       variable=self.character_var,
+                                       command=self.on_character)
+        self.menu.add_cascade(label="Character", menu=characters)
+        sizes = tk.Menu(self.menu, tearoff=0)
+        for name in PET_SIZES:
+            sizes.add_radiobutton(label=name, value=name, variable=self.size_var,
+                                  command=self.on_size)
+        self.menu.add_cascade(label="Size", menu=sizes)
+        self.menu.add_checkbutton(label="Light outline (dark wallpapers)",
+                                  variable=self.rim_var, command=self.on_rim_toggle)
+        self.menu.add_checkbutton(label="Walk along the taskbar when idle",
+                                  variable=self.walk_var, command=self.on_walk_toggle)
+        self.menu.add_checkbutton(label="Gravity (drop to the taskbar)",
+                                  variable=self.gravity_var,
+                                  command=self.on_gravity_toggle)
+        pc_menu = tk.Menu(self.menu, tearoff=0)
+        for value, label in COMPUTER_MODES:
+            pc_menu.add_radiobutton(label=label, value=value, variable=self.computer_var,
+                                    command=self.on_computer_mode)
+        self.menu.add_cascade(label="Computer control", menu=pc_menu)
+        self.menu.add_checkbutton(label="Always use tools (more tokens)",
+                                  variable=self.tools_var,
+                                  command=self.on_tools_toggle)
+        self.menu.add_checkbutton(label="Read replies aloud",
+                                  variable=self.speak_var,
+                                  command=self.on_speak_toggle)
+        self.menu.add_command(label="Stop speaking", command=self.stop_speaking)
+        self.menu.add_separator()
+        self.menu.add_checkbutton(label="News briefings (3 a day)",
+                                  variable=self.brief_var,
+                                  command=lambda: self.save_flag("briefing",
+                                                                 self.brief_var))
+        self.menu.add_checkbutton(label="Claude Code alerts",
+                                  variable=self.cc_var,
+                                  command=lambda: self.save_flag("cc_alerts",
+                                                                 self.cc_var))
+        self.menu.add_checkbutton(label="React to Claude Code sessions",
+                                  variable=self.watch_var,
+                                  command=self.on_watch_toggle)
+        self.menu.add_checkbutton(label='Wake word ("Hey Bob")',
+                                  variable=self.wake_var,
+                                  command=self.on_wake_toggle)
+        usage_menu = tk.Menu(self.menu, tearoff=0)
+        usage_menu.add_command(label="Show usage", command=self.show_usage)
+        usage_menu.add_checkbutton(label="Usage ring when hovering the pet",
+                                   variable=self.usage_var,
+                                   command=lambda: self.save_flag("usage_ring",
+                                                                  self.usage_var))
+        usage_menu.add_command(label="Connect Claude Code limits (status line)",
+                               command=self.connect_status_line)
+        self.menu.add_cascade(label="Usage meter", menu=usage_menu)
+        keys_menu = tk.Menu(self.menu, tearoff=0)
+        keys_menu.add_command(label="Show keystroke stats", command=self.show_keys)
+        keys_menu.add_checkbutton(label="Count keystrokes", variable=self.keys_var,
+                                  command=self.on_keys_toggle)
+        self.menu.add_cascade(label="Keystrokes", menu=keys_menu)
+        self.menu.add_command(
+            label=f"Check for updates (v{self.app_version})" if self.app_version
+            else "Check for updates", command=lambda: self.update_check(manual=True))
+        self.menu.add_checkbutton(label="Focus guard (watch for distractions)",
+                                  variable=self.guard_var,
+                                  command=lambda: self.save_flag("focus_guard",
+                                                                 self.guard_var))
+        self.menu.add_checkbutton(label="Strict mode (minimize distractions)",
+                                  variable=self.strict_var,
+                                  command=lambda: self.save_flag("strict_focus",
+                                                                 self.strict_var))
+        self.menu.add_checkbutton(label="Water reminder (every hour)",
+                                  variable=self.water_var, command=self.on_water_toggle)
+        remind = tk.Menu(self.menu, tearoff=0)
+        for minutes in REMIND_CHOICES:
+            remind.add_radiobutton(label=f"{minutes} min" if minutes else "Off",
+                                   value=minutes, variable=self.remind_var,
+                                   command=lambda: self.save_flag("remind_minutes",
+                                                                  self.remind_var))
+        self.menu.add_cascade(label="Remind me about tasks every", menu=remind)
+        self.menu.add_separator()
+        self.ai_menu = tk.Menu(self.menu, tearoff=0, postcommand=self.fill_ai_menu)
+        self.menu.add_cascade(label="AI provider", menu=self.ai_menu)
+        self.menu.add_separator()
+        self.menu.add_command(label="Quit", command=self.quit)
+
