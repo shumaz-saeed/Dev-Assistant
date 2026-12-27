@@ -916,3 +916,189 @@ class ClaudePet:
         self.menu.add_separator()
         self.menu.add_command(label="Quit", command=self.quit)
 
+    # ---------- AI provider link ----------
+    def provider_name(self) -> str:
+        return providers.SHORT.get(self.provider, "Claude")
+
+    def fill_ai_menu(self) -> None:
+        """Rebuilt each time it opens, so it shows the current provider's options."""
+        m = self.ai_menu
+        m.delete(0, "end")
+        for key, label in providers.PROVIDERS.items():
+            m.add_radiobutton(label=label, value=key, variable=self.provider_var,
+                              command=lambda k=key: self.set_provider(k))
+        m.add_separator()
+        info = self.account or {}
+        m.add_command(label=f"Status: {self.link_line(info)}", state="disabled")
+        if self.provider == "groq":
+            for name in providers.GROQ_MODELS:
+                m.add_radiobutton(label=f"Model: {name.split('/')[-1]}", value=name,
+                                  variable=self.groq_model_var,
+                                  command=lambda v=name: self.set_model(v))
+        if self.provider in providers.KEY_NAMES:
+            m.add_command(label="Set API key…", command=self.ask_key)
+            m.add_command(label="Get a key (opens browser)", command=self.open_key_page)
+            if info.get("linked"):
+                m.add_command(label="Remove key", command=self.remove_key)
+        else:
+            if not info.get("installed", True):
+                m.add_command(label="Install…", command=self.link_install)
+            if self.provider == "claude":
+                m.add_command(label="Sign in with Claude subscription",
+                              command=lambda: self.link_login(False))
+                m.add_command(label="Sign in with Console (API credits)",
+                              command=lambda: self.link_login(True))
+            else:
+                m.add_command(label="Sign in…", command=lambda: self.link_login(False))
+            if info.get("linked") and self.provider in ("claude", "codex"):
+                m.add_command(label="Sign out", command=self.link_logout)
+        m.add_command(label="Check again", command=self.check_link)
+
+    def link_line(self, info: dict) -> str:
+        if self.account is None:
+            return "checking…"
+        if not info.get("installed", True):
+            return "not installed"
+        if not info.get("linked"):
+            return "not linked"
+        if self.provider == "claude":
+            return account.describe(info)
+        return info.get("who") or "linked"
+
+    def provider_status(self, provider: str) -> dict:
+        if provider == "claude":
+            return account.status()
+        return providers.status(provider)
+
+    def linked(self) -> bool:
+        """True when requests can run; otherwise shows the link panel.
+
+        Before the first check finishes, requests go ahead (a missing login
+        shows up as an error, which also opens the panel).
+        """
+        if self.account is None or self.account.get("linked"):
+            return True
+        self.show_link_panel()
+        return False
+
+    def check_link(self, quiet: bool = False) -> None:
+        provider = self.provider
+
+        def work() -> None:
+            info = self.provider_status(provider)
+            self.post(lambda: self.link_checked(provider, info, quiet))
+        threading.Thread(target=work, daemon=True).start()
+
+    def link_checked(self, provider: str, info: dict, quiet: bool) -> None:
+        if provider != self.provider:  # switched while checking
+            return
+        was = self.account
+        self.account = info
+        if provider == "claude" and info.get("claude"):
+            self.claude = info["claude"]
+        if info["linked"]:
+            self.link_polling = False
+            if was is not None and not was.get("linked"):  # just signed in
+                self.cc_show(f"✅ **Linked to {providers.PROVIDERS[provider]}** "
+                             f"({self.link_line(info)}).\n\n"
+                             "Requests now use this account's plan or credits.",
+                             [], shake=False, auto_hide=8, tag="AI provider")
+            return
+        if not quiet:
+            self.show_link_panel()
+        if not self.link_polling and provider not in providers.KEY_NAMES:
+            self.link_polling = True  # notice the sign-in finishing by itself
+            self.root.after(5000, self.link_poll)
+
+    def link_poll(self) -> None:
+        if self.link_polling and not (self.account or {}).get("linked"):
+            self.check_link(quiet=True)
+            self.root.after(5000, self.link_poll)
+
+    def show_link_panel(self) -> None:
+        info = self.account or {}
+        name = providers.PROVIDERS[self.provider]
+        intro = (f"👋 **Link {name} first**\n\n"
+                 "The pet runs on your own account or key, so it uses your "
+                 "plan or credits.\n\n")
+        if self.provider in providers.KEY_NAMES:
+            md = intro + "Paste your API key. It is saved only in the pet's `.env` file."
+            actions = [("Enter API key", self.ask_key),
+                       ("Get a key", self.open_key_page)]
+        elif not info.get("installed", True):
+            md = intro + (f"1. **Install {name}** (opens a terminal)\n"
+                          "2. Press **Check again**, then sign in.")
+            actions = [("Install", self.link_install), ("Check again", self.check_link)]
+        elif self.provider == "claude":
+            md = intro + ("Sign in once in the terminal that opens. "
+                          "The pet notices when you are done.")
+            actions = [("Sign in (Claude plan)", lambda: self.link_login(False)),
+                       ("Sign in (API credits)", lambda: self.link_login(True))]
+        else:
+            md = intro + ("Sign in once in the terminal that opens. "
+                          "The pet notices when you are done.")
+            actions = [("Sign in", lambda: self.link_login(False))]
+        actions.append(("Use a different AI", self.show_provider_picker))
+        self.cc_show(md, actions, shake=False, auto_hide=None, tag="AI provider",
+                     stack=True)
+
+    def show_provider_picker(self) -> None:
+        actions = [(("● " if k == self.provider else "") + label,
+                    lambda k=k: self.set_provider(k))
+                   for k, label in providers.PROVIDERS.items()]
+        self.cc_show("**Which AI should the pet use?**\n\n"
+                     "Each one runs on your own plan or API key.",
+                     actions, shake=False, auto_hide=None, tag="AI provider",
+                     stack=True)
+
+    def set_provider(self, key: str) -> None:
+        self.provider_var.set(key)
+        if key == self.provider and (self.account or {}).get("linked"):
+            return
+        self.provider = key
+        self.state["provider"] = key
+        self.session_id = None  # chats don't carry over between providers
+        self.state.pop("session_id", None)
+        save_state(self.state)
+        self.account = None
+        self.link_polling = False
+        self.placeholder.configure(text=f"Ask {self.provider_name()}…")
+        self.model_btn.configure(text=self.model_label())
+        self.status(f"Now using {providers.PROVIDERS[key]}.", "info")
+        self.check_link()
+
+    def link_install(self) -> None:
+        if self.provider == "claude":
+            account.install()
+        else:
+            providers.install(self.provider)
+        self.status("Installing in a new terminal…", "info")
+
+    def link_login(self, console: bool) -> None:
+        if self.provider == "claude":
+            installed = (self.account or {}).get("installed")
+            account.login(self.claude if installed else None, console)
+        else:
+            providers.login(self.provider)
+        self.status("Finish signing in in the terminal / browser…", "info")
+        if not self.link_polling:
+            self.link_polling = True
+            self.root.after(5000, self.link_poll)
+
+    def link_logout(self) -> None:
+        provider = self.provider
+
+        def work() -> None:
+            try:
+                if provider == "claude":
+                    account.logout(self.claude)
+                else:
+                    providers.logout(provider)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self.post(self.check_link)
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_key_page(self) -> None:
+        webbrowser.open(providers.KEY_PAGES[self.provider])
+
