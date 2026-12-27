@@ -1542,3 +1542,229 @@ class ClaudePet:
         # Calm: breathing and eye moves are slow, a few frames a second do.
         return IDLE_SLEEP_MS if self.sleeping() else IDLE_TICK_MS
 
+    def update_ui(self, now: float) -> None:
+        """Per-frame UI touches: mic pulse, thinking timer, text reveal."""
+        if self.listening:
+            p = 0.5 + 0.5 * math.sin((now - self.t0) * 6)
+            self.mic_btn.configure(fg=lerp_color(RED, RED_SOFT, p))
+        if self.busy:
+            self.update_thinking(now)
+            self.draw_stream(now)
+            if self.stream_view:
+                on = int((now - self.t0) * 2.2) % 2 == 0
+                self.bubble_text.tag_configure(
+                    "stream_caret", foreground=ACCENT if on else PANEL_BG)
+        if self.hack_bars and self.fx.shown(self.hacks_win):
+            self.shimmer_hacks(now)
+        self.update_focus(now)
+        if self.reveal_shown < self.reveal_total:
+            p = min((now - self.reveal_start) / self.reveal_dur, 1.0)
+            shown = max(self.reveal_shown, round(self.reveal_total * (1 - (1 - p) ** 2)))
+            if shown != self.reveal_shown:
+                self.reveal_shown = shown
+                self.bubble_text.tag_remove("hidden", "1.0", f"1.0 + {shown} chars")
+                self.fit_bubble()
+
+    def keep_on_top(self) -> None:
+        # Some full-screen apps steal topmost; re-assert it periodically.
+        # Order matters: glow at the bottom, ring above it, pet on top.
+        self.glow.raise_()
+        if self.ring.win.winfo_viewable():
+            self.ring.win.attributes("-topmost", True)
+        for win in (self.root, self.bar, self.bubble, self.history, self.hover,
+                    self.tasks_win, self.hacks_win):
+            if win.winfo_viewable():
+                win.attributes("-topmost", True)
+        self.root.after(3000, self.keep_on_top)
+
+    # ---------- taskbar strolls ----------
+    def floor_y(self) -> int:
+        """Window y that stands the pet's feet on top of the taskbar."""
+        character = self.character_var.get()
+        if character not in self.feet_cache:
+            self.feet_cache[character] = feet_of(character)
+        feet = self.feet_cache[character][0]
+        return work_area()[3] - HOP_ROOM - (feet + 1) * ZOOM - ZOOM
+
+    def can_walk(self) -> bool:
+        """Only stroll when nothing needs the pet and no panel is open."""
+        if (not self.walk_var.get() or self.busy or self.listening
+                or self.is_speaking() or self.drag_start or self.drop_hover
+                or self.snipping or self.briefing or self.focus or self.cc_waiting):
+            return False
+        return not any(self.fx.shown(w) for w in (
+            self.bar, self.bubble, self.history, self.hover, self.tasks_win,
+            self.hacks_win))
+
+    def walk_state(self) -> str:
+        """"fall" (dropping to the taskbar), "move" or "pause"."""
+        w = self.walk
+        if not w:
+            return ""
+        if w["vy"] or w["y"] < w["floor"] - 0.5:
+            return "fall"
+        if w["legs"] and time.perf_counter() >= w["pause_until"]:
+            return "move"
+        return "pause"
+
+    def maybe_start_walk(self) -> None:
+        if time.time() < self.next_walk:
+            return
+        self.next_walk = time.time() + random.uniform(*WALK_EVERY)
+        if not self.can_walk() or idle_seconds() > WALK_USER_IDLE_MAX:
+            return
+        left, _top, right, _bottom = work_area()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        lo, hi = left, right - PET_W
+        if not lo <= x <= hi:
+            return  # parked on another monitor: stay put
+        # Cross the whole taskbar to the far edge, stopping to look around
+        # once or twice on the way; the next stroll heads back.
+        end = lo if x - lo > hi - x else hi
+        stops = sorted(random.uniform(0.2, 0.8) for _ in range(random.randint(1, 2)))
+        legs = [x + (end - x) * f for f in stops] + [float(end)]
+        now = time.perf_counter()
+        # gravity off: stroll along the height it was left at
+        floor = self.floor_y() if self.gravity_var.get() else y
+        # a pet parked higher up hops off and drops to the taskbar first
+        self.walk = {"x": float(x), "y": float(y), "floor": floor,
+                     "vy": -320.0 * DPI_SCALE if y < floor - 1 else 0.0,
+                     "legs": legs, "dir": 1 if end >= x else -1, "t": now,
+                     "pause_until": now + 0.6}
+
+    def update_walk(self, now: float) -> None:
+        w = self.walk
+        if not w:
+            self.maybe_start_walk()
+            return
+        if not w.get("drop") and not self.can_walk():
+            self.end_walk()
+            return
+        dt = min(now - w["t"], 0.1)
+        w["t"] = now
+        state = self.walk_state()
+        if state == "fall":
+            w["vy"] += WALK_GRAVITY * dt
+            w["y"] = min(w["y"] + w["vy"] * dt, w["floor"])
+            if w["y"] >= w["floor"] and w["vy"] > 0:
+                w["vy"] = 0.0
+                w["pause_until"] = now + 0.7
+                self.start_hop(0.25, 2 * ZOOM)  # landing bounce
+        elif w["y"] > w["floor"]:
+            w["y"] = float(w["floor"])  # pet sat lower than the taskbar top
+        elif state == "move":
+            target = w["legs"][0]
+            gap = target - w["x"]
+            w["dir"] = 1 if gap > 0 else -1
+            step = WALK_SPEED * dt
+            if abs(gap) <= step:
+                w["x"] = target
+                w["legs"].pop(0)
+                w["pause_until"] = now + random.uniform(0.8, 2.6)
+            else:
+                w["x"] += w["dir"] * step
+        elif not w["legs"] and now >= w["pause_until"]:
+            self.end_walk()
+            return
+        self.root.geometry(f"+{round(w['x'])}+{round(w['y'])}")
+        if w.get("drop"):  # open panels follow the falling pet
+            self.place_ring()
+            if any(self.fx.shown(win) for win in (self.bar, self.bubble, self.history)):
+                self.place_popups()
+
+    def drop_to_floor(self) -> None:
+        """Gravity: fall from wherever the pet is down onto the taskbar."""
+        if not self.gravity_var.get() or self.walk or self.drag_start:
+            return
+        left, _top, right, _bottom = work_area()
+        x, y = self.root.winfo_x(), self.root.winfo_y()
+        if not left <= x <= right - PET_W:
+            return  # parked on another monitor: leave it there
+        floor = self.floor_y()
+        if abs(y - floor) <= 1:
+            return
+        now = time.perf_counter()
+        self.walk = {"x": float(x), "y": float(y), "floor": floor, "vy": 0.0,
+                     "legs": [], "dir": 1, "t": now, "pause_until": now,
+                     "drop": True}
+
+    def end_walk(self) -> None:
+        """Stop where the pet stands and remember the spot."""
+        if not self.walk:
+            return
+        self.walk = None
+        self.state["x"], self.state["y"] = self.root.winfo_x(), self.root.winfo_y()
+        save_state(self.state)
+
+    # ---------- dragging ----------
+    def on_press(self, event: tk.Event) -> None:
+        self.last_active = time.time()
+        self.end_walk()
+        self.drag_start = (event.x_root - self.root.winfo_x(),
+                           event.y_root - self.root.winfo_y())
+        self.drag_last = (event.x_root, time.perf_counter())
+        self.moved = False
+
+    def on_drag(self, event: tk.Event) -> None:
+        if not self.drag_start:
+            return
+        x = event.x_root - self.drag_start[0]
+        y = event.y_root - self.drag_start[1]
+        if not self.moved and abs(x - self.root.winfo_x()) + abs(y - self.root.winfo_y()) < 3:
+            return  # ignore tiny jitter so clicks stay clicks
+        lx, lt = self.drag_last
+        now = time.perf_counter()
+        velocity = (event.x_root - lx) / max(now - lt, 1e-3)
+        self.drag_last = (event.x_root, now)
+        # body lags behind the motion, like it's being carried
+        self.sway_target = max(-SWAY_ROOM, min(SWAY_ROOM, -velocity * 0.012))
+        self.root.geometry(f"+{x}+{y}")
+        self.place_ring()
+        self.moved = True
+        self.fx.hide(self.hover)
+        self.place_popups()
+
+    def on_release(self, _event: tk.Event) -> None:
+        if self.moved:
+            self.state["x"], self.state["y"] = self.root.winfo_x(), self.root.winfo_y()
+            save_state(self.state)
+            if not self.gravity_var.get():
+                self.start_hop(0.28, 2.5 * ZOOM)  # little landing bounce
+        elif self.cc_waiting:  # waving about a permission prompt: take me there
+            sid, wait = max(self.cc_waiting.items(), key=lambda kv: kv[1]["since"])
+            self.cc_waiting.pop(sid, None)
+            self.cc_focus(wait["event"])
+        else:
+            self.start_hop(0.22, 2 * ZOOM)
+            self.toggle_bar()
+        self.drag_start = None
+        if self.moved:
+            self.drop_to_floor()
+
+    # ---------- layout ----------
+    def place_popups(self) -> None:
+        """Ask box sits centered below the pet; bubble and history above it.
+
+        If the box would run off the bottom of the screen (pet parked near
+        the taskbar), it flips above the pet and the bubble stacks above it.
+        """
+        left, top, right, bottom = work_area()
+        rx, ry = self.root.winfo_x(), self.root.winfo_y()
+        cx = rx + PET_W // 2
+        sprite_top = ry + HOP_ROOM
+
+        def clamp(x: int, y: int, w: int, h: int) -> tuple[int, int]:
+            return min(max(x, left), right - w), min(max(y, top), bottom - h)
+
+        def size(win: tk.Toplevel) -> tuple[int, int]:
+            win.update_idletasks()
+            return win.winfo_reqwidth(), win.winfo_reqheight()
+
+        bw, bh = size(self.bar)
+        # Decide using the fully grown height so the box never jumps sides.
+        line_px = tkfont.Font(font=self.font).metrics("linespace")
+        max_bh = self.bar_line_h + (BAR_MAX_LINES - 1) * line_px
+        self.bar_below = ry + PET_H + 4 + max_bh <= bottom
+        by = ry + PET_H + 4 if self.bar_below else sprite_top - bh - 6
+        self.fx.place(self.bar, *clamp(cx - bw // 2, by, bw, bh))
+
