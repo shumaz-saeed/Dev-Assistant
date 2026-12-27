@@ -577,3 +577,162 @@ WEB_FALLBACK = {"whatsapp": "https://web.whatsapp.com", "spotify": "https://open
                 "linkedin": "https://www.linkedin.com", "github": "https://github.com"}
 
 
+def find_app(name: str) -> tuple[str, str] | None:
+    q = re.sub(r"\s+app$", "", name.lower().strip())
+    apps = start_apps()
+    q = APP_ALIASES.get(q, q)
+    lower = [(n.lower(), n, a) for n, a in apps]
+    # tiers: exact name, then whole-word match ("chrome" in "Google Chrome"),
+    # then any substring; within a tier real apps beat web / extension
+    # shortcuts, then the shortest name (the app itself, not "Chrome Remote Desktop")
+    for test in (lambda n: n == q,
+                 lambda n: re.search(rf"\b{re.escape(q)}\b", n) is not None,
+                 lambda n: q in n):
+        hits = [(n, a) for low, n, a in lower if test(low)]
+        if hits:
+            return min(hits, key=lambda h: (bool(WEB_APP_ID.search(h[1])), len(h[0])))
+    close = difflib.get_close_matches(q, [low for low, _, _ in lower], n=1, cutoff=0.75)
+    if close:
+        return next((n, a) for low, n, a in lower if low == close[0])
+    return None
+
+
+def open_target(target: str) -> str:
+    t = os.path.expandvars(os.path.expanduser(target.strip().strip('"')))
+    low = t.lower()
+    if low in FOLDERS:
+        path = Path.home() / FOLDERS[low]
+        osplat.open_path(path)
+        return f"Opened {path}"
+    if re.match(r"^[a-z][a-z0-9+.-]*:", t, re.I) and not re.match(r"^[a-z]:[\\/]", t, re.I):
+        osplat.open_path(t)  # https:, mailto:, ms-settings:, spotify: ...
+        return f"Opened {t}"
+    if re.fullmatch(r"(www\.)?[\w-]+(\.[\w-]+)+(/\S*)?", t) and not Path(t).exists():
+        osplat.open_path("https://" + t)
+        return f"Opened https://{t}"
+    if Path(t).exists():
+        osplat.open_path(t)
+        return f"Opened {t}"
+    app = find_app(t)
+    web = WEB_FALLBACK.get(re.sub(r"^(my |the )|\s+(app|desktop|web)$", "", low).strip())
+    if not app and web:
+        osplat.open_path(web)
+        return (f"'{target}' isn't installed as an app, so opened its web version "
+                f"{web} in the browser (it may need a few seconds to load).")
+    if app:
+        if osplat.IS_WINDOWS:
+            subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app[1]}"],
+                             **osplat.popen_kwargs())
+        else:
+            osplat.launch_desktop(app[1])
+        return f"Opened the app {app[0]}"
+    exe = shutil.which(t)
+    if exe:
+        subprocess.Popen([exe], **osplat.popen_kwargs())
+        return f"Started {exe}"
+    names = difflib.get_close_matches(low, [n.lower() for n, _ in start_apps()], n=5,
+                                      cutoff=0.4)
+    return (f"Couldn't find an app, file or site called '{target}'."
+            + (f" Similar apps: {', '.join(names)}." if names else ""))
+
+
+# ---------- system ----------
+class _Power(ctypes.Structure):
+    _fields_ = [("ACLineStatus", ctypes.c_byte), ("BatteryFlag", ctypes.c_byte),
+                ("BatteryLifePercent", ctypes.c_byte), ("Reserved1", ctypes.c_byte),
+                ("BatteryLifeTime", wintypes.DWORD), ("BatteryFullLifeTime", wintypes.DWORD)]
+
+
+class _Mem(ctypes.Structure):
+    _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+
+def powershell(command: str, timeout: int = 60) -> str:
+    if not osplat.IS_WINDOWS:
+        return osplat.run_shell(command, timeout)
+    out = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                          command], capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=timeout, **osplat.popen_kwargs(),
+                         stdin=subprocess.DEVNULL)
+    text = (out.stdout + ("\n" + out.stderr if out.stderr.strip() else "")).strip()
+    return text or f"(no output, exit code {out.returncode})"
+
+
+def system_info() -> str:
+    lines = [time.strftime("Time: %A %d %B %Y, %I:%M %p")]
+    if not osplat.IS_WINDOWS:
+        try:
+            mem = Path("/proc/meminfo").read_text(encoding="utf-8")
+            total = avail = 0
+            for line in mem.splitlines():
+                if line.startswith("MemTotal:"):
+                    total = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1])
+            if total:
+                used = 100 * (1 - avail / total)
+                lines.append(f"Memory: {used:.0f}% used of {total / 2**20:.1f} GB")
+        except (OSError, ValueError):
+            pass
+        try:
+            load = os.getloadavg()[0]
+            lines.append(f"CPU load (1 min): {load:.2f}")
+        except OSError:
+            pass
+        try:
+            bat = next(Path("/sys/class/power_supply").glob("BAT*"), None)
+            if bat:
+                pct = (bat / "capacity").read_text().strip()
+                status = (bat / "status").read_text().strip()
+                lines.append(f"Battery: {pct}% ({status})")
+        except OSError:
+            pass
+        disk = shutil.disk_usage("/")
+        lines.append(f"Disk /: {disk.free / 2**30:.0f} GB free of {disk.total / 2**30:.0f} GB")
+        try:
+            up = float(Path("/proc/uptime").read_text().split()[0])
+            lines.append(f"Up for {int(up) // 86400}d {int(up) % 86400 // 3600}h "
+                         f"{int(up) % 3600 // 60}m")
+        except (OSError, ValueError):
+            pass
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("8.8.8.8", 80))
+            lines.append(f"Local IP: {s.getsockname()[0]} (online)")
+            s.close()
+        except OSError:
+            lines.append("Network: offline")
+        return "\n".join(lines)
+    p = _Power()
+    if kernel32.GetSystemPowerStatus(ctypes.byref(p)) and p.BatteryFlag != -128:
+        plug = "plugged in" if p.ACLineStatus == 1 else "on battery"
+        lines.append(f"Battery: {p.BatteryLifePercent}% ({plug})")
+    m = _Mem(dwLength=ctypes.sizeof(_Mem))
+    kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    lines.append(f"Memory: {m.dwMemoryLoad}% used of {m.ullTotalPhys / 2**30:.1f} GB")
+    try:
+        cpu = powershell("(Get-CimInstance Win32_Processor | Measure-Object "
+                         "-Property LoadPercentage -Average).Average", 20)
+        lines.append(f"CPU: {cpu}% busy")
+    except subprocess.TimeoutExpired:
+        pass
+    disk = shutil.disk_usage(Path.home().anchor)
+    lines.append(f"Disk {Path.home().anchor}: {disk.free / 2**30:.0f} GB free of "
+                 f"{disk.total / 2**30:.0f} GB")
+    kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+    up = kernel32.GetTickCount64() // 1000
+    lines.append(f"Up for {up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m")
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        lines.append(f"Local IP: {s.getsockname()[0]} (online)")
+        s.close()
+    except OSError:
+        lines.append("Network: offline")
+    return "\n".join(lines)
+
+
