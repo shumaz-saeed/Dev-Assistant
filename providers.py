@@ -148,3 +148,152 @@ def _sse(resp) -> "iter[dict]":
             continue
 
 
+def gemini_headers(key: str) -> dict:
+    return {"x-goog-api-key": key}
+
+
+def check_key(provider: str, key: str) -> tuple[bool, str]:
+    """Validate a key with a free model-list call. Returns (ok, detail).
+
+    For Gemini, `detail` on success is the best Flash model the key can use.
+    """
+    if provider == "groq":
+        req = _request(f"{GROQ_URL}/models", {"Authorization": f"Bearer {key}"})
+    else:
+        req = _request(f"{GEMINI_URL}/models?pageSize=200", gemini_headers(key))
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return False, _http_error(exc)
+    except (OSError, ValueError) as exc:
+        return False, f"Could not reach the API: {exc}"
+    if provider == "groq":
+        ids = {m.get("id") for m in data.get("data", [])}
+        if not ids & set(GROQ_MODELS):
+            return False, "This key can't use gpt-oss models."
+        return True, ""
+    model = pick_gemini_model(data.get("models", []))
+    return (True, model) if model else (False, "No Gemini Flash model on this key.")
+
+
+def pick_gemini_model(models: list[dict]) -> str:
+    """Newest stable Flash or Flash-Lite chat model (falls back to previews).
+
+    Free Gemini keys often have a better quota on Flash-Lite, so that name
+    is allowed. Image, TTS, audio, live and embed models stay skipped.
+    """
+    best: tuple = ()
+    for m in models:
+        name = m.get("name", "").removeprefix("models/")
+        if ("generateContent" not in m.get("supportedGenerationMethods", [])
+                or "flash" not in name or re.search(
+                    r"image|tts|audio|live|embed|thinking|exp|8b", name)):
+            continue
+        ver = [int(x) for x in re.findall(r"\d+", name.split("flash")[0])]
+        stable = "preview" not in name and not re.search(r"-\d{2}-\d{2}|-\d{3}$", name)
+        lite = "lite" in name
+        rank = (stable, lite, ver, name.endswith("-flash-lite") or name.endswith("-flash"))
+        if not best or rank > best[0]:
+            best = (rank, name)
+    return best[1] if best else ""
+
+
+# ---------- status ----------
+def which(exe: str) -> str | None:
+    return shutil.which(exe)
+
+
+def find_agy() -> str | None:
+    """Antigravity CLI path (winget link, or the PowerShell installer's folder)."""
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    for path in (shutil.which("agy"), local / "Microsoft" / "WinGet" / "Links" / "agy.exe",
+                 local / "agy" / "bin" / "agy.exe"):
+        if path and Path(path).exists():
+            return str(path)
+    return None
+
+
+def pick_agy_model(models: list[str], effort: str) -> str:
+    """Newest Gemini Flash model at the effort's thinking level ("" = CLI default)."""
+    level = AGY_LEVEL.get(effort, "low")
+    flash = [m for m in models if re.fullmatch(rf"gemini-[\d.]+-flash-{level}", m)]
+    ver = lambda m: [int(x) for x in re.findall(r"\d+", m.split("-flash")[0])]  # noqa: E731
+    return max(flash, key=ver) if flash else ""
+
+
+def status(provider: str) -> dict:
+    """{"installed", "linked", "who"} for a non-Claude provider."""
+    if provider in KEY_NAMES:
+        key = get_key(provider)
+        return {"installed": True, "linked": bool(key),
+                "who": f"key {mask(key)}" if key else ""}
+    if provider == "codex":
+        exe = which("codex")
+        if not exe:
+            return {"installed": False, "linked": False, "who": ""}
+        try:
+            out = subprocess.run([exe, "login", "status"], capture_output=True,
+                                 text=True, timeout=30, **osplat.popen_kwargs())
+            text = (out.stdout + out.stderr).strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return {"installed": True, "linked": False, "who": ""}
+        ok = out.returncode == 0 and "logged in" in text.lower()
+        who = text.replace("Logged in using ", "").strip() if ok else ""
+        return {"installed": True, "linked": ok, "who": who}
+    if provider == "antigravity":
+        exe = find_agy()
+        if not exe:
+            return {"installed": False, "linked": False, "who": ""}
+        try:  # listing models needs a signed-in account
+            out = subprocess.run([exe, "models"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=60,
+                                 stdin=subprocess.DEVNULL, **osplat.popen_kwargs())
+        except (OSError, subprocess.TimeoutExpired):
+            return {"installed": True, "linked": False, "who": ""}
+        models = [ln.split("\t")[0] for ln in out.stdout.splitlines() if "\t" in ln]
+        return {"installed": True, "linked": out.returncode == 0 and bool(models),
+                "who": "Google account", "models": models}
+    return {"installed": False, "linked": False, "who": ""}
+
+
+def open_terminal(command: str) -> None:
+    osplat.open_terminal(command)
+
+
+def install(provider: str) -> None:
+    open_terminal(INSTALL[provider])
+
+
+def login(provider: str) -> None:
+    """Open the provider's own sign-in in a terminal."""
+    if provider == "codex":
+        open_terminal("codex login")
+    elif provider == "antigravity":
+        exe = find_agy() or "agy"
+        open_terminal(f"Write-Host 'Sign in with Google in the browser, then type /quit.'; "
+                      f"& '{exe}'")
+
+
+def logout(provider: str) -> None:
+    if provider == "codex" and which("codex"):
+        subprocess.run([which("codex"), "logout"], capture_output=True,
+                       timeout=30, **osplat.popen_kwargs())
+
+
+# ---------- local chat history ----------
+def new_session(provider: str) -> str:
+    return f"{provider}:{uuid.uuid4()}"
+
+
+def session_provider(session: str | None) -> str:
+    """Which provider a pet session id belongs to (plain UUIDs are Claude)."""
+    if session and ":" in session:
+        return session.split(":", 1)[0]
+    return "claude"
+
+
+def _chat_file(session: str) -> Path:
+    return CHATS_DIR / (re.sub(r"[^\w-]", "_", session) + ".json")
+
+
