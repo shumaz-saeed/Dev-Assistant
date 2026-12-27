@@ -1768,3 +1768,226 @@ class ClaudePet:
         by = ry + PET_H + 4 if self.bar_below else sprite_top - bh - 6
         self.fx.place(self.bar, *clamp(cx - bw // 2, by, bw, bh))
 
+        anchor_y = sprite_top + 6 if self.bar_below else by - 6
+        for win in (self.bubble, self.history, self.tasks_win, self.hacks_win):
+            w, h = size(win)
+            y = anchor_y - h if anchor_y - h > top else ry + PET_H + bh + 10
+            self.fx.place(win, *clamp(cx - w // 2, y, w, h))
+
+        hw, hh = size(self.hover)
+        hy = ry + PET_H + 2 if ry + PET_H + 2 + hh <= bottom else sprite_top - hh - 4
+        self.fx.place(self.hover, *clamp(cx - hw // 2, hy, hw, hh))
+        gw, gh = size(self.hack_badge)
+        gy = ry + PET_H + 2 if ry + PET_H + 2 + gh <= bottom else sprite_top - gh - 4
+        self.fx.place(self.hack_badge, *clamp(cx - gw // 2, gy, gw, gh))
+
+    # ---------- ask box ----------
+    def build_bar(self) -> None:
+        self.bar, inner = self.popup()
+        self.logo_btn = tk.Label(inner, text="✱", bg=PANEL_BG, fg=ACCENT,
+                                 font=(self.font[0], 13, "bold"), cursor="hand2",
+                                 padx=3)
+        self.logo_btn.pack(side="left", anchor="n", padx=(7, 1), pady=4)
+        self.logo_btn.bind("<Enter>", lambda _e: self.logo_btn.configure(
+            bg=HOVER_BG, fg=ACCENT_HOVER))
+        self.logo_btn.bind("<Leave>", lambda _e: self.logo_btn.configure(
+            bg=PANEL_BG, fg=ACCENT))
+        self.logo_btn.bind("<Button-1>", lambda _e: self.toggle_quick_menu())
+        self.mic_btn = self.icon_button(inner, "🎤", self.toggle_listen,
+                                        ("Segoe UI Emoji", 11), side="right",
+                                        anchor="n", padx=(0, 6), pady=4)
+        self.send_btn = self.icon_button(inner, "➤", self.send_clicked,
+                                         (self.font[0], 11), fg=PANEL_BG,
+                                         hover_fg=ACCENT, side="right",
+                                         anchor="n", pady=4)
+        self.effort_btn = tk.Label(inner, text=self.effort, bg=INPUT_BG, fg=MUTED,
+                                   font=self.font_small, cursor="hand2",
+                                   padx=6, pady=1)
+        self.effort_btn.pack(side="right", anchor="n", padx=4, pady=9)
+        self.effort_btn.bind("<Button-1>", lambda _e: self.open_effort_drop(
+            self.effort_btn))
+        self.model_btn = tk.Label(inner, text=self.model_label(), bg=INPUT_BG, fg=MUTED,
+                                  font=self.font_small, cursor="hand2",
+                                  padx=6, pady=1)
+        self.model_btn.pack(side="right", anchor="n", padx=(4, 0), pady=9)
+        self.model_btn.bind("<Button-1>", lambda _e: self.open_model_drop(
+            self.model_btn))
+
+        holder = tk.Frame(inner, bg=PANEL_BG)
+        holder.pack(side="left", fill="x", expand=True, pady=8)
+        self.entry = tk.Text(holder, width=BAR_CHARS, height=1, wrap="word",
+                             bg=PANEL_BG, fg=PANEL_FG, relief="flat",
+                             font=self.font, **CARET, padx=0, pady=0,
+                             selectbackground=ACCENT_DARK, highlightthickness=0)
+        self.entry.pack(fill="x")
+        self.placeholder = tk.Label(holder, text=f"Ask {self.provider_name()}…", bg=PANEL_BG,
+                                    fg=MUTED, font=self.font)
+        self.placeholder.place(x=CARET_GAP, y=0)
+        self.placeholder.bind("<Button-1>", lambda _e: self.entry.focus_force())
+
+        self.entry.bind("<Return>", self.on_enter)
+        self.entry.bind("<KeyRelease>", lambda _e: self.update_placeholder())
+        # Re-measure once the box has its real width (wrapping depends on it).
+        self.entry.bind("<Configure>", lambda _e: self.update_placeholder())
+        self.entry.bind("<FocusIn>", lambda _e: set_border(self.bar, ACCENT))
+        self.entry.bind("<FocusOut>", lambda _e: set_border(self.bar, BORDER))
+        self.bar.update_idletasks()
+        self.bar_line_h = self.bar.winfo_reqheight()
+        self.bar_below = True
+        self.entry.bind("<Escape>", lambda _e: self.hide_all())
+        self.entry.bind("<Control-m>", lambda _e: self.toggle_listen() or "break")
+
+    def focus_input(self, win: tk.Toplevel, widget: tk.Widget) -> None:
+        """Give a popup real keyboard focus so its caret shows and blinks.
+
+        Borderless windows are not activated by Windows on their own, so
+        bring the window to the foreground first, then focus the field.
+        """
+        osplat.focus_window_id(win)
+        widget.focus_force()
+        widget.after(60, widget.focus_force)  # once the fade-in has mapped it
+
+    def entry_text(self) -> str:
+        return self.entry.get("1.0", "end-1c")
+
+    def set_entry(self, text: str) -> None:
+        self.entry.delete("1.0", "end")
+        self.entry.insert("1.0", text)
+        self.entry.mark_set("insert", "end")
+        self.update_placeholder()
+
+    def update_placeholder(self) -> None:
+        """Show the hint when empty and grow the box to fit wrapped lines."""
+        has_text = bool(self.entry_text().strip())
+        if self.entry_text():
+            self.placeholder.place_forget()
+        else:
+            self.placeholder.place(x=CARET_GAP, y=0)
+        self.send_btn.configure(fg=ACCENT if has_text else PANEL_BG)
+        self.entry.update_idletasks()
+        breaks = self.entry.count("1.0", "end-1c", "displaylines")
+        height = min((breaks[0] if breaks else 0) + 1, BAR_MAX_LINES)
+        if int(self.entry.cget("height")) != height:
+            self.entry.configure(height=height)
+            if self.fx.shown(self.bar):
+                self.place_popups()
+        self.entry.see("insert")
+
+    # ---------- themed dropdown (✱ quick menu, effort list) ----------
+    def build_drop(self) -> None:
+        self.drop, self.drop_inner = self.popup()
+        self.drop_anchor: tk.Widget | None = None
+        self.drop.bind("<FocusOut>", lambda _e: self.root.after(120, self.drop_focus_check))
+        self.drop.bind("<Escape>", lambda _e: self.hide_drop())
+
+    def drop_focus_check(self) -> None:
+        """Close the dropdown once focus moves to anything outside it."""
+        try:
+            focus = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            focus = None
+        if focus is None or focus.winfo_toplevel() is not self.drop:
+            self.hide_drop()
+
+    def hide_drop(self) -> None:
+        self.drop_anchor = None
+        self.fx.hide(self.drop)
+
+    def open_drop(self, anchor: tk.Widget, items: list) -> None:
+        """Show a dark menu under `anchor`.
+
+        items: (icon, label, hint, action) rows, or None for a divider.
+        hint is grey text on the right ("✓" is drawn in the accent colour).
+        """
+        for child in self.drop_inner.winfo_children():
+            child.destroy()
+        for item in items:
+            if item is None:
+                tk.Frame(self.drop_inner, bg=BORDER, height=1).pack(fill="x", padx=10,
+                                                                    pady=3)
+                continue
+            icon, text, hint, action = item
+            row = tk.Frame(self.drop_inner, bg=PANEL_BG, cursor="hand2")
+            row.pack(fill="x", padx=4)
+            parts = [row,
+                     tk.Label(row, text=icon, bg=PANEL_BG, fg=ACCENT, width=3,
+                              font=("Segoe UI Emoji", 10)),
+                     tk.Label(row, text=text, bg=PANEL_BG, fg=PANEL_FG, anchor="w",
+                              font=self.font_small, padx=2, pady=5)]
+            parts[1].pack(side="left", padx=(4, 0))
+            parts[2].pack(side="left", fill="x", expand=True)
+            if hint:
+                tip = tk.Label(row, text=hint, bg=PANEL_BG, font=self.font_small,
+                               fg=ACCENT if hint == "✓" else MUTED, padx=10)
+                tip.pack(side="right")
+                parts.append(tip)
+
+            def paint(color: str, parts: list = parts) -> None:
+                for w in parts:
+                    w.configure(bg=color)
+            for w in parts:
+                w.bind("<Enter>", lambda _e, f=paint: f(HOVER_BG))
+                w.bind("<Leave>", lambda _e, f=paint: f(PANEL_BG))
+                w.bind("<Button-1>", lambda _e, a=action: (
+                    self.hide_drop(), self.root.after(10, a)))
+        tk.Frame(self.drop_inner, bg=PANEL_BG, height=4).pack()
+        self.drop.update_idletasks()
+        w, h = self.drop.winfo_reqwidth(), self.drop.winfo_reqheight()
+        left, top, right, bottom = work_area()
+        x = anchor.winfo_rootx() - 6
+        y = anchor.winfo_rooty() + anchor.winfo_height() + 6
+        if y + h > bottom:  # no room below: open upwards
+            y = anchor.winfo_rooty() - h - 6
+        self.drop_anchor = anchor
+        self.fx.place(self.drop, min(max(x, left), right - w), max(y, top))
+        self.fx.show(self.drop, slide=-1 if y > anchor.winfo_rooty() else 1)
+        self.focus_input(self.drop, self.drop)
+
+    def toggle_quick_menu(self) -> None:
+        if self.fx.shown(self.drop) and self.drop_anchor is self.logo_btn:
+            self.hide_drop()
+            return
+        on = lambda var: "✓" if var.get() else ""  # noqa: E731
+        u = self.chat.usage
+        flip = lambda var, fn: lambda: (var.set(not var.get()), fn())  # noqa: E731
+        items = [
+            ("⌨", "Ask", "Ctrl+Alt+Space", lambda: self.focus_input(self.bar, self.entry)),
+            ("🎤", "Talk", "Ctrl+M", self.toggle_listen),
+            ("🎙", "Listen all the time", on(self.cont_var), self.toggle_continuous),
+            ("📷", "Screenshot", "", self.snip),
+            None,
+            ("💬", "New chat", "", self.new_chat),
+            ("🗜", "Compact chat",
+             f"context {chatlog.short(u['context'])}" if u["context"] else "",
+             self.compact_chat),
+            ("🕘", "Chat history", "", self.toggle_history),
+            ("📋", "Copy last reply", "", self.copy_reply),
+            None,
+            ("✨", "Model", f"{self.model_label()}  ›",
+             lambda: self.open_model_drop(self.logo_btn)),
+            ("🧠", "Effort", f"{self.effort}  ›",
+             lambda: self.open_effort_drop(self.logo_btn)),
+            ("🤖", "AI", f"{self.provider_name()}  ›", self.show_provider_picker),
+            ("🔧", "Always use tools", on(self.tools_var),
+             flip(self.tools_var, self.on_tools_toggle)),
+            ("🔊", "Read replies aloud", on(self.speak_var),
+             flip(self.speak_var, self.on_speak_toggle)),
+            None,
+            ("✓", "Tasks", "", self.toggle_tasks),
+            ("📊", "Usage", "", self.show_usage),
+            ("⌨", "Keystrokes", keys.short(keys.today_count(self.state)) + " today",
+             self.show_keys),
+        ]
+        self.open_drop(self.logo_btn, items)
+
+    def open_effort_drop(self, anchor: tk.Widget) -> None:
+        def pick(level: str) -> None:
+            self.effort_var.set(level)
+            self.set_effort()
+        self.open_drop(anchor, [("", level, "✓" if level == self.effort else "",
+                                 lambda lv=level: pick(lv)) for level in EFFORTS])
+
+    def send_clicked(self) -> None:
+        if self.entry_text().strip() or self.listening or self.finishing:
+            self.on_enter(None)
+
