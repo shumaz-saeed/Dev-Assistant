@@ -439,3 +439,224 @@ def claude_usage(result: dict, context: int = 0) -> dict:
             "context": context or sent + u.get("output_tokens", 0), "window": window}
 
 
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def speech_text(markdown: str) -> str:
+    """Strip markdown so text-to-speech does not read symbols aloud."""
+    text = re.sub(r"```.*?```", " (code omitted) ", markdown, flags=re.S)
+    text = re.sub(r"`([^`]*)`", r"\1", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"^[#>\-*+\s]+", "", text, flags=re.M)
+    text = re.sub(r"[*_~|]", "", text)
+    return text[:6000]
+
+
+def work_area() -> tuple[int, int, int, int]:
+    """Screen area not covered by the taskbar: (left, top, right, bottom)."""
+    return osplat.work_area()
+
+
+def feet_of(character: str) -> tuple[int, int, int]:
+    """(lowest row, left col, right col) of a character's idle pose."""
+    grid = compose(character)
+    rows = [y for y, row in enumerate(grid) if any(row)]
+    cols = [x for row in grid for x, c in enumerate(row) if c]
+    return (rows[-1] if rows else SIZE - 1,
+            min(cols) if cols else 0, max(cols) if cols else SIZE - 1)
+
+
+class ClaudePet:
+    def __init__(self) -> None:
+        self.state = load_state()
+        self.session_id: str | None = self.state.get("session_id")
+        self.chat = chatlog.ChatLog()  # messages, tokens and summary of this chat
+        self.hack_data = hackmode.load()  # per-hackathon workspaces, active one
+        self.hack_view: str | None = None  # hackathon whose workspace is open
+        self.hack_coach_last = 0.0
+        self.hack_coach_dirs: list[str] = []  # read by the watcher thread
+        self.hack_milestone_check = 0.0
+        self.hack_linking = False  # project picker open in the workspace
+        self.compacting = False
+        self.pending_prompt = ""  # the request running now, kept on success
+        self.effort: str = self.state.get("effort", DEFAULT_EFFORT)
+        self.claude_model: str = self.state.get("claude_model", MODEL)
+        if self.claude_model not in CLAUDE_MODELS:
+            self.claude_model = MODEL
+        self.claude = find_claude()
+        saved = self.state.get("provider")
+        if saved:
+            self.provider = saved
+        elif providers.get_key("groq"):
+            self.provider = "groq"
+        elif providers.get_key("gemini"):
+            self.provider = "gemini"
+        elif osplat.find_claude():
+            self.provider = "claude"
+        else:
+            self.provider = "groq"  # paste a free key from the menu
+        if self.provider == "gemini-cli":  # Gemini CLI was replaced by Antigravity
+            self.provider = "antigravity"
+        if self.provider not in providers.PROVIDERS:
+            self.provider = "claude"
+        # Claude Code link: None until checked, then account.status() output
+        self.account: dict | None = None
+        self.link_polling = False
+        self.events: queue.Queue[Callable[[], None]] = queue.Queue()
+        self.busy = False
+        self.busy_since = 0.0
+        self.busy_label = "Thinking"
+        self.unread = False
+        # streaming reply: the text so far, what is on screen, redraw timing
+        self.thinking_prompt = ""
+        self.stream_view = False
+        self.stream_pending: str | None = None
+        self.stream_shown = ""
+        self.stream_drawn_at = 0.0
+        self.stream_width = 0
+        self.listening = False
+        self.listener: "LiveListener | None" = None
+        self.listen_gen = 0
+        self.voice_base = ""
+        self.voice_used = False
+        self.finishing = False
+        self.send_pending = False
+        self.speak_proc: subprocess.Popen | None = None
+        self.last_reply = ""
+        # animation state (time based, so smooth at any refresh rate)
+        self.t0 = time.perf_counter()
+        self.blink_until = 0.0
+        self.next_blink = self.t0 + random.uniform(2, 5)
+        self.hat_tip_until = 0.0
+        # eyes follow the mouse: last pointer spot, when it last moved,
+        # and a short debounce so the pupils don't flicker on boundaries
+        self.pointer = (0, 0)
+        self.pointer_moved = 0.0
+        self.gaze_now = "open"
+        self.gaze_next = ("open", 0.0)
+        self.happy_until = 0.0
+        self.hop: tuple[float, float, float] | None = None  # start, dur, height
+        self.shake: tuple[float, float] | None = None  # start, dur
+        self.sway = 0.0
+        self.sway_target = 0.0
+        self.last_drawn: tuple = ()
+        self.last_active = time.time()
+        self.drag_start: tuple[int, int] | None = None
+        self.drag_last: tuple[int, float] = (0, 0.0)
+        self.moved = False
+        self.reveal_total = 0
+        self.reveal_shown = 0
+        self.reveal_start = 0.0
+        self.reveal_dur = 0.0
+        self.feet_cache: dict[str, tuple[int, int, int]] = {}
+        self.tasks = TaskStore(self.state, lambda: save_state(self.state))
+        self.hack_bars: list[tuple[tk.Canvas, list[int], list[str], str]] = []
+        self.hack_clocks: list[tuple[tk.Label, dict]] = []
+        self.hack_mtime = 0.0
+        self.hack_removing: str | None = None
+        self.hack_adding = False
+        self.hack_paste_url: str | None = None
+        self.hack_paste_focus = ""  # which competition, for a page that lists several
+        self.guard = FocusGuard(self.state.get("distractions", DEFAULT_DISTRACTIONS))
+        self.last_reminder = time.time()
+        self.reminder_hide_job: str | None = None
+        # focus timer: {"mode": "focus"|"break", "task_id", "text", "start", "end"}
+        self.focus: dict | None = self.state.get("focus")
+        # computer control: the AI operates the PC through computer.py, never deleting
+        self.computer_mode: str = self.state.get("computer_mode", "ask")
+        self.computer = computer.Computer(
+            confirm=self.confirm_action, pet=self.pet_tool,
+            mode=lambda: self.computer_mode,
+            on_action=lambda summary: self.post(lambda: self.computer_step(summary)))
+        self.talk_back = False  # this request answers out loud (voice / continuous)
+        self.spoke_plan = False  # ...and already said what it is about to do
+        self.echo_until = 0.0  # mic ignores the pet's own voice until then
+        self.bridge = computer.serve(self.computer)
+        self.claude_proc: subprocess.Popen | None = None  # the running request
+        self.work_gen = 0  # one number per request, to spot interrupted ones
+        self.stopped_gen = -1
+        # continuous voice
+        self.cont: "LiveListener | None" = None
+        self.cont_gen = 0
+        self.cont_final = ""  # everything heard this session
+        self.cont_used = 0  # how much of cont_final was already handled
+        self.cont_job: str | None = None
+        self.cont_interrupted = False
+
+        self.root = tk.Tk()
+        self.root.title("Claude Pet")
+        self.root.overrideredirect(True)
+        self.root.attributes("-topmost", True)
+        self.transparent_ok = osplat.apply_transparency(self.root, TRANSPARENT)
+        pet_bg = TRANSPARENT if self.transparent_ok else PANEL_BG
+        self.root.configure(bg=pet_bg)
+        self.fx = Fader(self.root)
+        family = pick_font("Segoe UI Variable Text", "Segoe UI", "Ubuntu",
+                           "Cantarell", "Noto Sans", "DejaVu Sans")
+        self.font = (family, 10)
+        self.font_small = (family, 8)
+        self.font_bold = (family, 10, "bold")
+
+        self.effort_var = tk.StringVar(value=self.effort)
+        self.speak_var = tk.BooleanVar(value=self.state.get("speak", False))
+        self.tools_var = tk.BooleanVar(value=self.state.get("always_tools", False))
+        self.guard_var = tk.BooleanVar(value=self.state.get("focus_guard", True))
+        self.water_var = tk.BooleanVar(value=self.state.get("water", True))
+        self.water_next = time.time() + water.INTERVAL_SECONDS
+        self.keys_var = tk.BooleanVar(value=self.state.get("key_counter", True))
+        self.key_counter = keys.Counter()
+        self.keys_saved = time.time()
+        if self.keys_var.get():
+            self.key_counter.start()
+        self.app_version = updater.installed_version()
+        self.update_checking = False
+        self.root.after(4000, self.announce_update)
+        self.root.after(updater.FIRST_CHECK_DELAY_MS, self.update_poll)
+        self.rim_var = tk.BooleanVar(value=self.state.get("rim", True))
+        self.cc_var = tk.BooleanVar(value=self.state.get("cc_alerts", True))
+        self.brief_var = tk.BooleanVar(value=self.state.get("briefing", True))
+        self.walk_var = tk.BooleanVar(value=self.state.get("walk", True))
+        # gravity on: the pet drops to the taskbar after you let go of it;
+        # off: it stays wherever you put it (and strolls at that height)
+        self.gravity_var = tk.BooleanVar(value=self.state.get("gravity", True))
+        self.size_var = tk.StringVar(value=PET_SIZE)
+        self.watch_var = tk.BooleanVar(value=self.state.get("cc_watch", True))
+        self.usage_var = tk.BooleanVar(value=self.state.get("usage_ring", True))
+        self.wake_var = tk.BooleanVar(value=self.state.get("wake_word", True))
+        self.editor_var = tk.StringVar(value=self.state.get("editor", "insiders"))
+        self.project_list: list[dict] | None = None
+        self.project_lock = threading.Lock()
+        self.searcher = projects.Searcher()
+        # current stroll: {"x", "y", "floor", "vy", "legs", "dir", "t", "pause_until"}
+        self.walk: dict | None = None
+        self.next_walk = time.time() + random.uniform(*WALK_EVERY)
+        self.attachment: dict | None = None
+        self.drop_hover = False
+        self.snipping = False
+        self.briefing = False
+        self.brief_session: str | None = None
+        self.strict_var = tk.BooleanVar(value=self.state.get("strict_focus", True))
+        self.provider_var = tk.StringVar(value=self.provider)
+        self.groq_model_var = tk.StringVar(
+            value=self.state.get("groq_model", providers.GROQ_MODELS[0]))
+        self.remind_var = tk.IntVar(value=self.state.get("remind_minutes",
+                                                         DEFAULT_REMIND_MINUTES))
+        self.focus_min_var = tk.IntVar(
+            value=self.clamp_focus(self.state.get("focus_minutes",
+                                                  FOCUS_SECONDS // 60)))
+        character = self.state.get("character", DEFAULT_CHARACTER)
+        self.character_var = tk.StringVar(
+            value=character if character in CHARACTERS else DEFAULT_CHARACTER)
+        self.computer_var = tk.StringVar(value=self.computer_mode)
+
