@@ -608,3 +608,141 @@ class Run:
                                       {"role": "model", "text": reply}])
         return reply, session, None
 
+    def _pc_specs(self) -> list[dict]:
+        import computer
+        specs = computer.SPECS
+        if self.provider == "groq":
+            out = []
+            for spec in specs:
+                if spec["name"] == "screen":
+                    spec = json.loads(json.dumps(spec))
+                    spec["parameters"]["properties"]["action"]["enum"] = ["read_text"]
+                out.append(spec)
+            return out
+        return specs
+
+    def _groq_tools(self, key: str, session: str, history: list[dict],
+                    prompt: str, messages: list[dict]
+                    ) -> tuple[str | None, str | None, str | None]:
+        tools = [{"type": "function",
+                  "function": {"name": s["name"], "description": s["description"],
+                               "parameters": s["parameters"]}}
+                 for s in self._pc_specs()]
+        reply = ""
+        for _ in range(8):
+            body = {"model": self.groq_model, "messages": messages, "tools": tools,
+                    "reasoning_effort": GROQ_EFFORT.get(self.effort, "low")}
+            req = _request(f"{GROQ_URL}/chat/completions",
+                           {"Authorization": f"Bearer {key}"}, body)
+            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                data = json.loads(resp.read())
+            used = data.get("usage") or {}
+            if used:
+                self.usage = {"in": used.get("prompt_tokens", 0),
+                              "out": used.get("completion_tokens", 0),
+                              "context": used.get("total_tokens", 0), "window": 131_072}
+            choice = (data.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                reply = CITATION.sub("", msg.get("content") or "")
+                break
+            messages.append(msg)
+            for call in calls:
+                fn = call.get("function") or {}
+                name = fn.get("name") or ""
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except ValueError:
+                    args = {}
+                self.on_tool(name)
+                text, _image = self.pc_call(name, args)
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                 "content": text})
+        usage.record("groq", int((self.usage or {}).get("context") or 0))
+        if not reply.strip():
+            return None, None, "Groq sent an empty reply."
+        self.on_text(reply)
+        save_chat(session, history + [{"role": "user", "text": prompt},
+                                      {"role": "model", "text": reply}])
+        return reply, session, None
+
+    def _gemini_tools(self, key: str, model: str, session: str, history: list[dict],
+                      prompt: str) -> tuple[str | None, str | None, str | None]:
+        parts: list[dict] = [{"text": prompt}]
+        for img in self.images:
+            mime = mimetypes.guess_type(img)[0] or "image/png"
+            parts.append({"inline_data": {"mime_type": mime, "data": base64.b64encode(
+                Path(img).read_bytes()).decode()}})
+        contents = ([{"role": m["role"], "parts": [{"text": m["text"]}]} for m in history]
+                    + [{"role": "user", "parts": parts}])
+        decls = [{"name": s["name"], "description": s["description"],
+                  "parameters": s["parameters"]} for s in self._pc_specs()]
+        reply = ""
+        for _ in range(8):
+            body: dict = {"contents": contents,
+                          "systemInstruction": {"parts": [{"text": self.system}]},
+                          "tools": [{"functionDeclarations": decls}]}
+            if self.web:
+                body["tools"].append({"google_search": {}})
+            req = _request(f"{GEMINI_URL}/models/{model}:generateContent",
+                           gemini_headers(key), body)
+            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                data = json.loads(resp.read())
+            meta = data.get("usageMetadata") or {}
+            if meta:
+                tokens = meta.get("totalTokenCount", 0)
+                out = (meta.get("candidatesTokenCount", 0)
+                       + meta.get("thoughtsTokenCount", 0))
+                self.usage = {"in": meta.get("promptTokenCount", 0), "out": out,
+                              "context": tokens, "window": 1_048_576}
+            cand = (data.get("candidates") or [{}])[0]
+            parts_out = ((cand.get("content") or {}).get("parts") or [])
+            calls = [p["functionCall"] for p in parts_out if p.get("functionCall")]
+            texts = [p.get("text", "") for p in parts_out
+                     if p.get("text") and not p.get("thought")]
+            if not calls:
+                reply = "".join(texts)
+                break
+            contents.append({"role": "model", "parts": parts_out})
+            response_parts = []
+            for call in calls:
+                name = call.get("name") or ""
+                args = call.get("args") or {}
+                self.on_tool(name)
+                text, image = self.pc_call(name, args)
+                response_parts.append({"functionResponse": {
+                    "name": name, "response": {"result": text}}})
+                if image and Path(image).is_file():
+                    mime = mimetypes.guess_type(str(image))[0] or "image/png"
+                    response_parts.append({"inline_data": {
+                        "mime_type": mime,
+                        "data": base64.b64encode(Path(image).read_bytes()).decode()}})
+            contents.append({"role": "user", "parts": response_parts})
+        usage.record("gemini", int((self.usage or {}).get("context") or 0))
+        if not reply.strip():
+            return None, None, "Gemini sent an empty reply."
+        self.on_text(reply)
+        save_chat(session, history + [{"role": "user", "text": prompt},
+                                      {"role": "model", "text": reply}])
+        return reply, session, None
+
+
+def one_shot(provider: str, system: str, prompt: str, effort: str = "low",
+             groq_model: str = GROQ_MODELS[0], gemini_model: str = "",
+             usage_out: dict | None = None) -> str | None:
+    """A single stateless request (project picking etc.). None on failure.
+
+    usage_out, when given, is filled with the request's token counts.
+    """
+    run = Run(provider, prompt, system, None, effort, web=False, tools=False,
+              cwd=Path.home(), groq_model=groq_model, gemini_model=gemini_model)
+    reply, session, error = run.run()
+    if usage_out is not None:
+        usage_out.update(run.usage)
+    if session and provider != "codex":
+        try:
+            _chat_file(session).unlink()
+        except OSError:
+            pass
+    return None if error else reply
