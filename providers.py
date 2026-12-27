@@ -297,3 +297,145 @@ def _chat_file(session: str) -> Path:
     return CHATS_DIR / (re.sub(r"[^\w-]", "_", session) + ".json")
 
 
+def load_chat(session: str | None) -> list[dict]:
+    if not session:
+        return []
+    try:
+        return json.loads(_chat_file(session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def save_chat(session: str, history: list[dict]) -> None:
+    CHATS_DIR.mkdir(exist_ok=True)
+    _chat_file(session).write_text(
+        json.dumps(history[-2 * HISTORY_TURNS:]), encoding="utf-8")
+
+
+def _file_block(paths: list[str]) -> str:
+    parts = []
+    for p in paths:
+        try:
+            text = Path(p).read_text(encoding="utf-8", errors="replace")[:FILE_CHARS]
+        except OSError as exc:
+            text = f"(could not read: {exc})"
+        parts.append(f'<file path="{p}">\n{text}\n</file>')
+    return "\n".join(parts)
+
+
+# ---------- runners ----------
+class Run:
+    """One request. `run()` returns (reply, session, error)."""
+
+    def __init__(self, provider: str, prompt: str, system: str, session: str | None,
+                 effort: str, web: bool, tools: bool, cwd: Path,
+                 images: list[str] | None = None, files: list[str] | None = None,
+                 on_text: OnText | None = None, on_tool: OnTool | None = None,
+                 groq_model: str = GROQ_MODELS[0], gemini_model: str = "",
+                 agy_models: list[str] | None = None,
+                 pc_call: Callable | None = None) -> None:
+        self.provider, self.prompt, self.system = provider, prompt, system
+        self.session = session if session_provider(session) == provider else None
+        self.effort, self.web, self.tools, self.cwd = effort, web, tools, cwd
+        self.images, self.files = images or [], files or []
+        self.on_text = on_text or (lambda _t: None)
+        self.on_tool = on_tool or (lambda _t: None)
+        self.groq_model, self.gemini_model = groq_model, gemini_model
+        self.agy_models = agy_models or []
+        self.pc_call = pc_call  # Computer.call, when Groq/Gemini may use PC tools
+        # tokens of this request: {"in", "out", "context", "window"}
+        self.usage: dict = {}
+
+    def run(self) -> tuple[str | None, str | None, str | None]:
+        try:
+            if self.provider == "codex":
+                return self.codex()
+            if self.provider == "antigravity":
+                return self.antigravity()
+            if self.provider == "groq":
+                return self.groq()
+            if self.provider == "gemini":
+                return self.gemini_api()
+        except urllib.error.HTTPError as exc:
+            return None, None, _http_error(exc)
+        except (OSError, ValueError) as exc:
+            return None, None, f"{PROVIDERS[self.provider]} failed: {exc}"
+        return None, None, f"Unknown provider {self.provider}"
+
+    # --- CLIs ---
+    def _stream_cli(self, cmd: list[str], stdin: str | None,
+                    handle: Callable[[dict], None]) -> tuple[int, str]:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                errors="replace", cwd=self.cwd,
+                                **osplat.popen_kwargs())
+        timer = threading.Timer(TIMEOUT_SECONDS, proc.kill)
+        timer.start()
+        err: list[str] = []
+        drain = threading.Thread(target=lambda: err.append(proc.stderr.read()),
+                                 daemon=True)
+        drain.start()
+        try:
+            if stdin is not None:
+                proc.stdin.write(stdin)
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            for line in proc.stdout:
+                try:
+                    handle(json.loads(line))
+                except ValueError:
+                    continue
+            proc.wait()
+        finally:
+            timer.cancel()
+        drain.join(timeout=2)
+        return proc.returncode, (err[0] if err else "").strip()
+
+    def codex(self) -> tuple[str | None, str | None, str | None]:
+        exe = which("codex")
+        if not exe:
+            return None, None, "Codex CLI is not installed."
+        thread = self.session.split(":", 1)[1] if self.session else None
+        sandbox = "workspace-write" if self.tools else "read-only"
+        opts = ["--json", "--skip-git-repo-check",
+                "-c", f'sandbox_mode="{sandbox}"',
+                "-c", f'model_reasoning_effort="{CODEX_EFFORT.get(self.effort, "low")}"']
+        if self.web or self.tools:
+            opts += ["-c", 'web_search="live"']
+        for img in self.images:
+            opts += ["-i", img]
+        cmd = [exe, "exec"] + (["resume", thread] if thread else []) + opts + ["-"]
+        text = self.prompt if thread else f"{self.system}\n\n{self.prompt}"
+        state = {"reply": "", "thread": thread, "error": ""}
+
+        def handle(ev: dict) -> None:
+            kind = ev.get("type")
+            item = ev.get("item", {})
+            if kind == "thread.started":
+                state["thread"] = ev.get("thread_id")
+            elif kind == "item.started" and item.get("type") in (
+                    "command_execution", "web_search", "file_change"):
+                self.on_tool({"command_execution": "Running a command…",
+                              "web_search": "Searching the web…",
+                              "file_change": "Editing files…"}[item["type"]])
+            elif kind == "item.completed" and item.get("type") == "agent_message":
+                state["reply"] = item.get("text", "")
+                self.on_text(state["reply"])
+            elif kind == "turn.completed":
+                used = ev.get("usage") or {}
+                self.usage = {"in": used.get("input_tokens", 0),
+                              "out": used.get("output_tokens", 0),
+                              "context": used.get("input_tokens", 0)
+                              + used.get("output_tokens", 0)}
+            elif kind in ("error", "turn.failed"):
+                state["error"] = (ev.get("message")
+                                  or ev.get("error", {}).get("message", "")) or "Codex error"
+
+        code, stderr = self._stream_cli(cmd, text, handle)
+        if state["reply"]:
+            return state["reply"], f"codex:{state['thread']}", None
+        return None, None, state["error"] or stderr[-400:] or f"Codex exited {code}"
+
