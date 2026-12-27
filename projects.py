@@ -509,3 +509,159 @@ def pick_top3(claude: str, query: str, candidates: list[dict],
 
 
 # ---------- launching ----------
+def pick_editor(preferred: str | None = None) -> str | None:
+    """VS Code CLI to use: the saved choice, else the build that's running."""
+    builds = {"insiders": shutil.which("code-insiders"), "stable": shutil.which("code")}
+    if preferred in builds and builds[preferred]:
+        return builds[preferred]
+    try:
+        if osplat.IS_WINDOWS:
+            running = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                                     text=True, timeout=10,
+                                     **osplat.popen_kwargs()).stdout
+        else:
+            running = subprocess.run(["ps", "-eo", "comm="], capture_output=True,
+                                     text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        running = ""
+    if osplat.IS_WINDOWS:
+        if "Code - Insiders.exe" in running and builds["insiders"]:
+            return builds["insiders"]
+        if '"Code.exe"' in running and builds["stable"]:
+            return builds["stable"]
+    else:
+        names = {ln.strip() for ln in running.splitlines()}
+        if "code-insiders" in names and builds["insiders"]:
+            return builds["insiders"]
+        if "code" in names and builds["stable"]:
+            return builds["stable"]
+    return builds["insiders"] or builds["stable"]
+
+
+def ext_manifest() -> dict:
+    return json.loads((EXT_DIR / "package.json").read_text(encoding="utf-8"))
+
+
+def ext_installed(editor: str) -> bool:
+    """Whether this VS Code build has the current companion extension."""
+    m = ext_manifest()
+    home = ".vscode-insiders" if "insiders" in editor.lower() else ".vscode"
+    folder = Path.home() / home / "extensions"
+    return any(folder.glob(f"{m['publisher']}.{m['name']}-{m['version']}*"))
+
+
+def build_vsix(out: Path) -> Path:
+    """Pack vscode-ext/ into a .vsix (a zip with a small manifest)."""
+    m = ext_manifest()
+    ident = (f'<Identity Language="en-US" Id="{m["name"]}" Version="{m["version"]}" '
+             f'Publisher="{m["publisher"]}"/>')
+    manifest = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">'
+        f'<Metadata>{ident}<DisplayName>{m["displayName"]}</DisplayName>'
+        f'<Description xml:space="preserve">{m["description"]}</Description>'
+        '<Properties><Property Id="Microsoft.VisualStudio.Code.Engine" '
+        f'Value="{m["engines"]["vscode"]}"/></Properties></Metadata>'
+        '<Installation><InstallationTarget Id="Microsoft.VisualStudio.Code"/></Installation>'
+        '<Dependencies/><Assets><Asset Type="Microsoft.VisualStudio.Code.Manifest" '
+        'Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>')
+    types = ('<?xml version="1.0" encoding="utf-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension=".json" ContentType="application/json"/>'
+             '<Default Extension=".js" ContentType="application/javascript"/>'
+             '<Default Extension=".vsixmanifest" ContentType="text/xml"/></Types>')
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", types)
+        z.writestr("extension.vsixmanifest", manifest)
+        for f in ("package.json", "extension.js"):
+            z.write(EXT_DIR / f, f"extension/{f}")
+    return out
+
+
+def ensure_extension(editor: str | None) -> bool:
+    """Install the companion extension into this VS Code build if missing."""
+    if not editor:
+        return False
+    if ext_installed(editor):
+        return True
+    tmp = Path(os.environ.get("TEMP") or os.environ.get("TMPDIR") or "/tmp")
+    vsix = build_vsix(tmp / "claude-pet-launcher.vsix")
+    try:
+        subprocess.run([editor, "--install-extension", str(vsix), "--force"],
+                       capture_output=True, timeout=120, **osplat.popen_kwargs())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return ext_installed(editor)
+
+
+def terminal_plan(project: dict, servers: bool) -> list[dict]:
+    """Terminals to open: dev servers first, Claude Code last (focused)."""
+    if osplat.IS_WINDOWS:
+        shell = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+        activate = (lambda v: f". '{v}'")
+    else:
+        shell = shutil.which("bash") or "/bin/bash"
+        activate = (lambda v: f"source '{v}'")
+    venv = find_venv(Path(project["path"]))
+    plan = []
+    if servers:
+        plan += [{"name": f"{s['label']} server", "cwd": s["dir"], "shell": shell,
+                  "commands": [s["cmd"]]} for s in project["servers"]]
+    plan.append({"name": "Claude", "cwd": project["path"], "shell": shell, "claude": True,
+                 "commands": ([activate(venv)] if venv else []) + [CLAUDE_COMMAND]})
+    return plan
+
+
+def wt_escape(text: str) -> str:
+    return text.replace(";", "\\;")  # wt splits its own commands on ';'
+
+
+def launch(project: dict, editor: str | None, servers: bool = True) -> list[str]:
+    """Open the project. Returns what was opened, for the pet to report."""
+    path = project["path"]
+    opened = []
+    server_notes = [f"`{s['cmd'].split(' && ')[-1]}`"
+                    + (f" ({s['label']})" if s["label"] != "dev" else "")
+                    for s in project["servers"]] if servers else []
+    if editor and ext_installed(editor):
+        # VS Code's own terminal: the window with this folder picks this up.
+        VSCODE_REQUEST.write_text(json.dumps({
+            "folder": path, "ts": time.time(),
+            "terminals": terminal_plan(project, servers)}), encoding="utf-8")
+        subprocess.Popen([editor, path], **osplat.popen_kwargs())
+        return ["VS Code", "Claude in its terminal"] + server_notes
+    if editor:
+        subprocess.Popen([editor, path], **osplat.popen_kwargs())
+        opened.append("VS Code")
+    if osplat.IS_WINDOWS:
+        shell = shutil.which("pwsh") or "powershell"
+        venv = find_venv(Path(path))
+        first = (f". '{venv}'; " if venv else "") + CLAUDE_COMMAND
+        tabs = [(project["name"][:24], path, first)]
+        if servers:
+            tabs += [(f"{s['label']} server", s["dir"], s["cmd"]) for s in project["servers"]]
+        wt = shutil.which("wt")
+        if wt:
+            args = [wt, "-w", "new"]
+            for i, (title, cwd, cmd) in enumerate(tabs):
+                if i:
+                    args.append(";")
+                    args.append("new-tab")
+                args += ["--title", wt_escape(title), "-d", cwd, shell, "-NoExit"]
+                if cmd:
+                    args += ["-Command", wt_escape(cmd)]
+            if len(tabs) > 1:
+                args += [";", "focus-tab", "-t", "0"]
+            subprocess.Popen(args, **osplat.popen_kwargs())
+        else:
+            for _title, cwd, cmd in tabs:
+                subprocess.Popen([shell, "-NoExit"] + (["-Command", cmd] if cmd else []),
+                                 cwd=cwd, **osplat.popen_kwargs(new_console=True))
+    else:
+        venv = find_venv(Path(path))
+        first = (f"source '{venv}'; " if venv else "") + CLAUDE_COMMAND
+        osplat.open_terminal(f"cd {path!r} && {first}")
+        if servers:
+            for s in project["servers"]:
+                osplat.open_terminal(f"cd {s['dir']!r} && {s['cmd']}")
+    opened.append("terminal")
+    return opened + server_notes
