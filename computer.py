@@ -357,3 +357,223 @@ def _process_name(pid: int) -> str:
         kernel32.CloseHandle(handle)
 
 
+def list_windows() -> list[dict]:
+    """Visible app windows, front to back: {hwnd, title, app}."""
+    if not osplat.IS_WINDOWS:
+        wins = osplat.list_windows()
+        if wins:
+            return wins
+        title, app, hwnd = osplat.foreground_app()
+        if title or app:
+            return [{"hwnd": hwnd, "title": title, "app": app}]
+        return []
+    me = os.getpid()
+    out: list[dict] = []
+
+    def visit(hwnd: int, _lp: int) -> bool:
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):  # GW_OWNER
+            return True
+        n = user32.GetWindowTextLengthW(hwnd)
+        if not n:
+            return True
+        cloaked = ctypes.c_int(0)
+        dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), 4)  # DWMWA_CLOAKED
+        if cloaked.value:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == me:
+            return True
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        title = buf.value
+        if title in ("Program Manager", "Windows Input Experience"):
+            return True
+        out.append({"hwnd": hwnd, "title": title, "app": _process_name(pid.value)})
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(visit), 0)
+    return out
+
+
+def find_window(query: str) -> dict | None:
+    q = (query or "").lower().strip()
+    wins = list_windows()
+    if not q:
+        if osplat.IS_WINDOWS:
+            fg = user32.GetForegroundWindow()
+            return next((w for w in wins if w["hwnd"] == fg), wins[0] if wins else None)
+        title, app, hwnd = osplat.foreground_app()
+        if title or app:
+            return {"hwnd": hwnd, "title": title, "app": app}
+        return wins[0] if wins else None
+    for w in wins:  # front-most match wins
+        if q in w["title"].lower() or q in w["app"].lower().removesuffix(".exe"):
+            return w
+    titles = {w["title"].lower(): w for w in wins}
+    close = difflib.get_close_matches(q, list(titles), n=1, cutoff=0.5)
+    return titles[close[0]] if close else None
+
+
+def focus_window(hwnd: int) -> None:
+    if not osplat.IS_WINDOWS:
+        if not osplat.focus_native(hwnd):
+            raise OSError("Focusing windows is limited on this Wayland session")
+        return
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    # Windows only lets the foreground app hand focus over; a tapped Alt
+    # key counts as user input and lifts that lock.
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.keybd_event(0x12, 0, 2, 0)
+    user32.SetForegroundWindow(hwnd)
+
+
+# ---------- keyboard / mouse (SendInput) ----------
+class _KeyInput(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _MouseInput(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _InputUnion(ctypes.Union):
+    _fields_ = [("ki", _KeyInput), ("mi", _MouseInput), ("pad", ctypes.c_byte * 32)]
+
+
+class _Input(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _InputUnion)]
+
+
+def _send(inputs: list[_Input]) -> None:
+    arr = (_Input * len(inputs))(*inputs)
+    user32.SendInput(len(inputs), arr, ctypes.sizeof(_Input))
+
+
+def _key(vk: int = 0, scan: int = 0, flags: int = 0) -> _Input:
+    inp = _Input(type=1)
+    inp.u.ki = _KeyInput(vk, scan, flags, 0, 0)
+    return inp
+
+
+VK = {"ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10, "win": 0x5B,
+      "windows": 0x5B, "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B,
+      "escape": 0x1B, "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+      "insert": 0x2D, "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+      "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27, "capslock": 0x14,
+      "printscreen": 0x2C, "menu": 0x5D, "plus": 0xBB, "minus": 0xBD,
+      "comma": 0xBC, "period": 0xBE, "volumeup": 0xAF, "volumedown": 0xAE,
+      "mute": 0xAD, "playpause": 0xB3, "nexttrack": 0xB0, "prevtrack": 0xB1}
+VK.update({f"f{i}": 0x6F + i for i in range(1, 25)})
+EXTENDED = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27, 0x5B, 0x5D}
+
+
+def _vk_of(name: str) -> int:
+    name = name.strip().lower()
+    if name in VK:
+        return VK[name]
+    if len(name) == 1:
+        res = user32.VkKeyScanW(ord(name))
+        if res != -1:
+            return res & 0xFF
+    raise ValueError(f"Unknown key: {name}")
+
+
+def press_keys(combo: str) -> None:
+    """'ctrl+shift+esc', 'enter', 'alt+f4'; several combos split by spaces/commas."""
+    if not osplat.IS_WINDOWS:
+        raise OSError("Typing and clicking are limited on Wayland; use X11 with xdotool, "
+                      "or ask the user to do this step.")
+    for chord in re.split(r"[\s,]+", combo.strip()):
+        if not chord:
+            continue
+        vks = [_vk_of(k) for k in chord.split("+") if k]
+        ext = lambda v: 1 if v in EXTENDED else 0  # noqa: E731
+        _send([_key(v, flags=ext(v)) for v in vks]
+              + [_key(v, flags=2 | ext(v)) for v in reversed(vks)])
+        time.sleep(0.05)
+
+
+def type_text(text: str) -> None:
+    if not osplat.IS_WINDOWS:
+        raise OSError("Typing is limited on Wayland; the pet will not inject keystrokes.")
+    for ch in text:
+        if CANCEL.is_set():
+            return
+        if ch == "\n":
+            press_keys("enter")
+            continue
+        code = ord(ch)
+        units = ([code] if code < 0x10000 else
+                 [0xD800 + ((code - 0x10000) >> 10), 0xDC00 + ((code - 0x10000) & 0x3FF)])
+        _send([_key(scan=u, flags=4) for u in units]
+              + [_key(scan=u, flags=4 | 2) for u in units])
+        time.sleep(0.004)
+
+
+def mouse(action: str, x: int | None, y: int | None, amount: int = 0) -> None:
+    if not osplat.IS_WINDOWS:
+        raise OSError("Mouse control is limited on Wayland.")
+    if x is not None and y is not None:
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.05)
+    down_up = {"click": (0x2, 0x4), "double_click": (0x2, 0x4),
+               "right_click": (0x8, 0x10)}
+    if action in down_up:
+        d, u = down_up[action]
+        for _ in range(2 if action == "double_click" else 1):
+            user32.mouse_event(d, 0, 0, 0, 0)
+            user32.mouse_event(u, 0, 0, 0, 0)
+            time.sleep(0.06)
+    elif action == "scroll":
+        user32.mouse_event(0x800, 0, 0, int(amount or -3) * 120, 0)
+
+
+# ---------- apps ----------
+_apps: dict = {"at": 0.0, "list": []}
+
+
+def start_apps() -> list[tuple[str, str]]:
+    """(name, AppID) of everything in the Start menu, cached for 10 minutes."""
+    if not osplat.IS_WINDOWS:
+        if time.time() - _apps["at"] > 600 or not _apps["list"]:
+            apps = osplat.linux_apps()
+            if apps:
+                _apps.update(at=time.time(), list=apps)
+        return _apps["list"]
+    if time.time() - _apps["at"] > 600 or not _apps["list"]:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-StartApps | ForEach-Object { $_.Name + \"`t\" + $_.AppID }"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, **osplat.popen_kwargs())
+        apps = [tuple(line.split("\t", 1)) for line in out.stdout.splitlines()
+                if "\t" in line]
+        if apps:
+            _apps.update(at=time.time(), list=apps)
+    return _apps["list"]
+
+
+APP_ALIASES = {"vs code": "visual studio code", "vscode": "visual studio code",
+               "code": "visual studio code", "word": "microsoft word",
+               "excel": "microsoft excel", "powerpoint": "microsoft powerpoint",
+               "task manager": "task manager", "cmd": "command prompt",
+               "terminal": "terminal", "file explorer": "file explorer",
+               "explorer": "file explorer", "browser": "microsoft edge"}
+WEB_APP_ID = re.compile(r"_crx_|\.(com|org|net|io)\b|https?:", re.I)
+# Apps with a web version: opened in the browser when not installed.
+WEB_FALLBACK = {"whatsapp": "https://web.whatsapp.com", "spotify": "https://open.spotify.com",
+                "teams": "https://teams.microsoft.com", "outlook": "https://outlook.live.com",
+                "telegram": "https://web.telegram.org", "discord": "https://discord.com/app",
+                "gmail": "https://mail.google.com", "youtube": "https://www.youtube.com",
+                "chatgpt": "https://chatgpt.com", "word": "https://www.office.com/launch/word",
+                "excel": "https://www.office.com/launch/excel",
+                "instagram": "https://www.instagram.com", "facebook": "https://www.facebook.com",
+                "linkedin": "https://www.linkedin.com", "github": "https://github.com"}
+
+
