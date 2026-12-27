@@ -1102,3 +1102,227 @@ class ClaudePet:
     def open_key_page(self) -> None:
         webbrowser.open(providers.KEY_PAGES[self.provider])
 
+    def ask_key(self) -> None:
+        provider = self.provider
+        name = providers.PROVIDERS[provider]
+        key = simpledialog.askstring(name, f"Paste your {name.replace(' API key', '')} "
+                                     "API key\n(saved only in the pet's .env file):",
+                                     show="•", parent=self.root)
+        key = (key or "").strip()
+        if not key:
+            return
+        self.status("Checking the key…", "info")
+
+        def work() -> None:
+            ok, detail = providers.check_key(provider, key)
+            self.post(lambda: self.key_checked(provider, key, ok, detail))
+        threading.Thread(target=work, daemon=True).start()
+
+    def key_checked(self, provider: str, key: str, ok: bool, detail: str) -> None:
+        if not ok:
+            self.cc_show(f"❌ **That key didn't work.**\n\n{detail}",
+                         [("Try again", self.ask_key), ("Get a key", self.open_key_page)],
+                         shake=True, auto_hide=None, tag="AI provider")
+            return
+        providers.set_key(provider, key)
+        if provider == "gemini" and detail:
+            self.state["gemini_model"] = detail
+            save_state(self.state)
+        self.account = {"installed": True, "linked": False}  # so the next check greets
+        self.check_link()
+
+    def remove_key(self) -> None:
+        providers.set_key(self.provider, "")
+        self.check_link()
+
+    def effort_menu(self) -> tk.Menu:
+        menu = tk.Menu(self.root, tearoff=0)
+        for level in EFFORTS:
+            menu.add_radiobutton(label=level, value=level,
+                                 variable=self.effort_var,
+                                 command=self.set_effort)
+        return menu
+
+    def show_menu(self, event: tk.Event) -> None:
+        self.fx.hide(self.hover)
+        self.menu.entryconfigure(
+            self.focus_menu_index,
+            label="Stop focus timer" if self.focus else self.focus_menu_label())
+        self.menu.tk_popup(event.x_root, event.y_root)
+
+    def set_effort(self) -> None:
+        self.effort = self.effort_var.get()
+        self.state["effort"] = self.effort
+        save_state(self.state)
+        self.effort_btn.configure(text=self.effort)
+
+    # ---------- model picker (like effort) ----------
+    def model_choices(self) -> list[tuple[str, str]]:
+        """(value, label) models the current provider can switch between.
+        Codex, Antigravity and the Gemini API pick theirs automatically."""
+        if self.provider == "claude":
+            return [(m, m.capitalize()) for m in CLAUDE_MODELS]
+        if self.provider == "groq":
+            return [(m, m.split("/")[-1]) for m in providers.GROQ_MODELS]
+        return [("auto", "auto")]
+
+    def current_model(self) -> str:
+        if self.provider == "claude":
+            return self.claude_model
+        if self.provider == "groq":
+            return self.groq_model_var.get()
+        return "auto"
+
+    def model_label(self) -> str:
+        return dict(self.model_choices()).get(self.current_model(), self.current_model())
+
+    def set_model(self, value: str) -> None:
+        if self.provider == "claude" and value in CLAUDE_MODELS:
+            self.claude_model = value
+            self.state["claude_model"] = value
+            save_state(self.state)
+        elif self.provider == "groq" and value in providers.GROQ_MODELS:
+            self.groq_model_var.set(value)
+            self.save_flag("groq_model", self.groq_model_var)
+        self.model_btn.configure(text=self.model_label())
+
+    def fill_model_menu(self) -> None:
+        """Right-click > Model, rebuilt for the current provider."""
+        m = self.model_menu
+        m.delete(0, "end")
+        current = self.current_model()
+        for value, label in self.model_choices():
+            m.add_command(label=("✓ " if value == current else "    ") + label,
+                          command=lambda v=value: self.set_model(v))
+
+    def open_model_drop(self, anchor: tk.Widget) -> None:
+        current = self.current_model()
+        self.open_drop(anchor, [("", label, "✓" if value == current else "",
+                                 lambda v=value: self.set_model(v))
+                                for value, label in self.model_choices()])
+
+    def on_character(self) -> None:
+        self.state["character"] = self.character_var.get()
+        save_state(self.state)
+        self.happy_until = time.time() + 1.5  # greet with the happy pose
+        self.start_hop(0.45, 6 * ZOOM)
+
+    def on_size(self) -> None:
+        """New size: save it and restart the pet, since every window is sized from it."""
+        size = self.size_var.get()
+        if size == PET_SIZE:
+            return
+        self.state["size"] = size
+        # keep the feet where they were: a bigger pet grows upward
+        old_h = PET_H
+        new_zoom = max(2, round(3 * DPI_SCALE * PET_SIZES[size]))
+        new_h = (5 + SIZE + 2) * new_zoom
+        self.state["x"] = self.root.winfo_x()
+        self.state["y"] = self.root.winfo_y() + old_h - new_h
+        save_state(self.state)
+        subprocess.Popen([osplat.gui_python(), str(Path(__file__).resolve())],
+                         cwd=str(APP_DIR), **osplat.popen_kwargs())
+        self.quit()
+
+    def on_walk_toggle(self) -> None:
+        self.save_flag("walk", self.walk_var)
+        if not self.walk_var.get():
+            self.end_walk()
+
+    def on_gravity_toggle(self) -> None:
+        self.save_flag("gravity", self.gravity_var)
+        if self.gravity_var.get():
+            self.drop_to_floor()
+        elif self.walk and self.walk_state() == "fall":
+            self.end_walk()  # stop mid-air, right where it is
+
+    def on_rim_toggle(self) -> None:
+        self.save_flag("rim", self.rim_var)
+        self.sprites.set_rim(RIM if self.rim_var.get() else None)
+
+    def save_flag(self, key: str, var: tk.Variable) -> None:
+        self.state[key] = var.get()
+        save_state(self.state)
+        if key == "remind_minutes":
+            self.last_reminder = time.time()
+
+    def on_computer_mode(self) -> None:
+        self.computer_mode = self.computer_var.get()
+        self.state["computer_mode"] = self.computer_mode
+        save_state(self.state)
+
+    def confirm_action(self, summary: str) -> bool | str:
+        """Ask in the bubble before a risky action ("ask" mode). Any thread."""
+        answer: list[bool | str] = [False]
+        done = threading.Event()
+
+        def pick(value: bool | str) -> None:
+            answer[0] = value
+            done.set()
+            if self.busy:
+                self.root.after(50, lambda: self.show_thinking(self.thinking_prompt))
+
+        def show() -> None:
+            self.set_bubble(f"Can I do this?\n{summary}", actions=[
+                ("Allow", lambda: pick(True)), ("Always", lambda: pick("always")),
+                ("Deny", lambda: pick(False))])
+            self.tool_tag.configure(text="Computer")
+            self.show_bubble()
+            self.start_hop(0.42, 6 * ZOOM)
+
+        self.post(show)
+        done.wait(120)  # no answer in 2 minutes: declined
+        return answer[0]
+
+    def pet_tool(self, name: str, args: dict) -> str:
+        """Reminders and to-dos asked for by the AI (runs on the Tk thread)."""
+        out: list[str] = ["Done."]
+        done = threading.Event()
+        text = str(args.get("text", "")).strip()
+
+        def run() -> None:
+            try:
+                if args.get("action") == "task":
+                    task = self.tasks.add(text)
+                    self.render_tasks()
+                    out[0] = f"Added the task “{task['text']}”." if task else "Empty task."
+                    return
+                delay = float(args.get("minutes") or 0) * 60
+                if args.get("at"):
+                    hh, mm = map(int, str(args["at"]).split(":"))
+                    now = time.localtime()
+                    delay = (hh * 3600 + mm * 60) - (now.tm_hour * 3600 + now.tm_min * 60
+                                                     + now.tm_sec)
+                    if delay < 0:
+                        delay += 24 * 3600
+                delay = max(1.0, delay)
+                self.root.after(int(delay * 1000), lambda: self.remind(
+                    f"⏰ **Reminder:** {text}", speak=text, shake=True))
+                out[0] = f"Reminder set for {time.strftime('%H:%M', time.localtime(time.time() + delay))}."
+            except (ValueError, tk.TclError) as exc:
+                out[0] = f"Couldn't set it: {exc}"
+            finally:
+                done.set()
+
+        self.post(run)
+        done.wait(10)
+        return out[0]
+
+    def mcp_config(self) -> str:
+        """--mcp-config JSON that points Claude Code at pet_mcp.py and the bridge."""
+        port, token = self.bridge
+        return json.dumps({"mcpServers": {"pc": {
+            "type": "stdio", "command": sys.executable,
+            "args": [str(APP_DIR / "pet_mcp.py")],
+            "env": {"CLAUDE_PET_BRIDGE": f"{port}:{token}"}}}})
+
+    def on_tools_toggle(self) -> None:
+        self.state["always_tools"] = self.tools_var.get()
+        save_state(self.state)
+
+    def on_speak_toggle(self) -> None:
+        self.state["speak"] = self.speak_var.get()
+        save_state(self.state)
+        if not self.speak_var.get():
+            self.stop_speaking()
+
