@@ -202,3 +202,158 @@ TERMINALS = {"windowsterminal.exe", "powershell.exe", "pwsh.exe", "cmd.exe",
 NO_DELETE = "Blocked: this pet never deletes anything ({}). Tell the user it's not allowed."
 
 
+def element_at(x: int, y: int) -> str:
+    """Names of the UI element under a screen point and its two parents."""
+    if not osplat.IS_WINDOWS:
+        return ""
+    script = f"""
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
+$e = [System.Windows.Automation.AutomationElement]::FromPoint((New-Object System.Windows.Point {int(x)}, {int(y)}))
+$w = [System.Windows.Automation.TreeWalker]::ControlViewWalker
+for ($i = 0; $i -lt 3 -and $e; $i++) {{ $e.Current.Name; $e = $w.GetParent($e) }}
+"""
+    try:
+        return powershell(script, 10)
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def blocked(name: str, args: dict, point: tuple[int, int] | None = None) -> str | None:
+    """Why this call would delete something, or None. Runs in every mode."""
+    action = str(args.get("action", ""))
+    if name == "run_command":
+        cmd = str(args.get("command", ""))
+        if DELETE_CMD.search(cmd):
+            return NO_DELETE.format("delete command")
+        if HIDDEN_CMD.search(cmd):
+            return NO_DELETE.format("hidden or encoded command")
+    if name == "files" and action == "write":
+        path = Path(os.path.expanduser(str(args.get("path", ""))))
+        if path.exists():
+            return NO_DELETE.format("overwriting an existing file; use a new file name")
+    if name == "open":
+        target = Path(os.path.expandvars(os.path.expanduser(
+            str(args.get("target", "")).strip().strip('"'))))
+        if target.suffix.lower() in SCRIPT_EXTS and target.is_file():
+            try:
+                code = target.read_text(encoding="utf-8", errors="replace")[:500_000]
+            except OSError:
+                code = ""
+            if DELETE_CMD.search(code):
+                return NO_DELETE.format("script that deletes")
+    if name == "keyboard":
+        for chord in re.split(r"[\s,]+", str(args.get("keys", "")).lower()):
+            parts = set(chord.split("+"))
+            if parts & DELETE_KEYS or parts == {"ctrl", "d"}:  # ctrl+d deletes in Explorer
+                return NO_DELETE.format("Delete key")
+        text = str(args.get("text", ""))
+        fg = find_window("") if text else None
+        if fg and fg["app"].lower() in TERMINALS and (DELETE_CMD.search(text)
+                                                      or HIDDEN_CMD.search(text)):
+            return NO_DELETE.format("delete command typed into a terminal")
+    if name == "mouse" and action in ("click", "double_click") and point:
+        label = element_at(*point)
+        if DELETE_UI.search(label):
+            return NO_DELETE.format(f"button “{' '.join(label.split())[:40]}”")
+    return None
+
+
+def describe(name: str, args: dict) -> str:
+    """Short human line for the approval popup and the thinking caption."""
+    a = {k: v for k, v in args.items() if v not in (None, "")}
+    action = a.get("action", "")
+
+    def cut(text: object, n: int = 60) -> str:
+        text = " ".join(str(text).split())
+        return text if len(text) <= n else text[:n - 1] + "…"
+
+    if name == "open":
+        return f"Open {cut(a.get('target'))}"
+    if name == "windows":
+        return "List windows" if action == "list" else f"{action.title()} “{cut(a.get('title'), 40)}”"
+    if name == "keyboard":
+        bits = []
+        if a.get("text"):
+            bits.append(f"Type “{cut(a['text'])}”")
+        if a.get("keys"):
+            bits.append(f"Press {a['keys']}")
+        return " then ".join(bits) or "Keyboard"
+    if name == "mouse":
+        where = f" at {a.get('x')}, {a.get('y')}" if "x" in a else ""
+        return f"{action.replace('_', ' ').capitalize()}{where}"
+    if name == "screen":
+        return "See your screen" if action == "screenshot" else (
+            f"Read the text in “{cut(a.get('title'), 40)}”" if a.get("title")
+            else "Read the text of the focused window")
+    if name == "media":
+        return (f"Set volume to {a.get('level')}%" if action == "set_volume"
+                else action.replace("_", " ").capitalize())
+    if name == "system":
+        return {"kill": f"Close the app {a.get('name')}", "info": "Check system info",
+                "processes": "List running apps", "lock": "Lock the PC",
+                "sleep": "Put the PC to sleep", "shutdown": "Shut down the PC in 60 s",
+                "restart": "Restart the PC in 60 s", "cancel_shutdown": "Cancel shutdown",
+                "brightness": f"Set brightness to {a.get('level')}%"}.get(action, action)
+    if name == "clipboard":
+        return "Read your clipboard" if action == "get" else "Copy text to the clipboard"
+    if name == "files":
+        return {"find": f"Find files “{cut(a.get('query'), 40)}”",
+                "list": f"List {cut(a.get('path'), 50)}",
+                "read": f"Read {cut(a.get('path'), 50)}",
+                "write": f"Write {cut(a.get('path'), 50)}"}.get(action, "Files")
+    if name == "run_command":
+        return f"Run: {cut(a.get('command'), 80)}"
+    if name == "web_page":
+        return f"Read {cut(a.get('url'), 50)}"
+    if name == "reminder":
+        return f"Remind: {cut(a.get('text'), 50)}" if action == "remind" else (
+            f"Add task: {cut(a.get('text'), 50)}")
+    if name == "wait":
+        return f"Wait {a.get('seconds')} s"
+    return name
+
+
+# ---------- Win32 helpers ----------
+user32 = kernel32 = dwmapi = None
+EnumWindowsProc = None
+if osplat.IS_WINDOWS:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    dwmapi = ctypes.WinDLL("dwmapi")
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    dwmapi.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                             ctypes.c_void_p, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                                    wintypes.LPWSTR,
+                                                    ctypes.POINTER(wintypes.DWORD)]
+
+
+def _process_name(pid: int) -> str:
+    if not osplat.IS_WINDOWS or kernel32 is None:
+        return ""
+    handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(520)
+        size = wintypes.DWORD(520)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return Path(buf.value).name
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
