@@ -225,3 +225,217 @@ BORDER = "#3D3935"
 SHADOW = "#141316"
 RIM = "#E4DAFB"  # thin light outline around the pet, for dark wallpapers
 
+# ---------- pet geometry & motion ----------
+# Pet size (menu "Size"): scales the sprite pixel size. Read before any
+# window exists, because every layout size below derives from ZOOM.
+PET_SIZES = {"Small": 2 / 3, "Normal": 1.0, "Large": 4 / 3, "Extra large": 5 / 3,
+             "Huge": 2.0}
+try:
+    PET_SIZE = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("size", "Normal")
+except (OSError, ValueError, AttributeError):
+    PET_SIZE = "Normal"
+if PET_SIZE not in PET_SIZES:
+    PET_SIZE = "Normal"
+ZOOM = max(2, round(3 * DPI_SCALE * PET_SIZES[PET_SIZE]))  # sprite pixel size on screen
+SPRITE_PX = SIZE * ZOOM
+SWAY_ROOM = 3 * ZOOM  # side room for drag sway / shake
+HOP_ROOM = 5 * ZOOM  # headroom for hops
+SHADOW_ROOM = 2 * ZOOM
+PET_W = SPRITE_PX + 2 * SWAY_ROOM
+PET_H = HOP_ROOM + SPRITE_PX + SHADOW_ROOM
+TICK_MS = 16  # ~60 fps, only while something moves
+IDLE_TICK_MS = 100  # awake but calm
+IDLE_SLEEP_MS = 200  # asleep (also how fast hotkeys are picked up)
+MEMORY_POLL_MS = 60_000  # check for models to unload / RAM to give back
+SPRITE_FPS = 16.7  # pose timing base (sprites were authored at this rate)
+SLEEP_AFTER_SECONDS = 3 * 60
+# idle strolls along the taskbar
+WALK_EVERY = (30, 45)  # seconds between strolls
+WALK_SPEED = 60 * DPI_SCALE  # screen px per second
+WALK_STEP_HZ = 3.4  # little bounces per second while walking
+WALK_GRAVITY = 2600 * DPI_SCALE  # px/s^2 when hopping down to the taskbar
+WALK_USER_IDLE_MAX = 60  # only stroll while you're using the PC
+
+BAR_CHARS = 34
+BAR_MAX_LINES = 6  # ask box grows downward up to this, then scrolls
+BUBBLE_CHARS = 44
+BUBBLE_MIN_CHARS = 16
+BUBBLE_MAX_LINES = 14
+REMIND_CHOICES = (15, 30, 45, 60, 0)  # minutes; 0 = off
+DEFAULT_REMIND_MINUTES = 45
+FOCUS_CHOICES = (15, 25, 30, 45, 60, 90)  # menu presets; any length works
+FOCUS_MIN_MINUTES, FOCUS_MAX_MINUTES = 1, 240
+TASK_POLL_MS = 5000
+TASKS_WIDTH = 340
+# Claude Code alerts: pet_hook.py (a Stop/Notification hook) appends events
+# here; the pet watches the file.
+CC_EVENTS_FILE = Path.home() / ".claude-pet-events.jsonl"
+CC_POLL_MS = 700
+CC_MIN_TURN_SECONDS = 20  # quick replies you watched happen don't alert
+WATCH_POLL_SECONDS = 1.5  # transcript watcher
+WAIT_MAX_SECONDS = 15 * 60  # stop waving about a permission prompt after this
+WAVE_HOP_SECONDS = 2.2
+USAGE_POLL_SECONDS = 60
+USAGE_COLORS = ((60, ("#6EE7B7", "#ECFDF5", "#24493E")),  # (below %, colors)
+                (80, ("#FDE68A", "#FFFBEB", "#4A4122")),
+                (101, ("#FCA5A5", "#FEF2F2", "#4E2626")))
+WAKE_SILENCE_MS = 8000  # after "Hey Bob": give up if nothing is said
+# Scoped calls (dropped files, screenshots, briefing): only the tools named,
+# a tiny system prompt and no MCP, so they cost far less than tools mode.
+SCOPED_PROMPT = ("You are a desktop pet assistant. Today is {today}. Reply short, "
+                 "in plain text, with minimal markdown.")
+SHOTS_DIR = pet_paths.SHOTS_DIR
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+DROP_TEXT_LIMIT = 20_000  # characters of dropped text sent to Claude
+DROP_ACTIONS = {
+    "Explain": "Explain this clearly and briefly.",
+    "Summarize": "Summarize this in a few short bullet points.",
+    "Fix": ("Find mistakes or bugs and show the corrected version. "
+            "Do not edit any files."),
+}
+SHOT_ACTIONS = {
+    "Explain": "What is in this screenshot? Explain it briefly.",
+    "Extract text": "Extract all text in this image exactly as written.",
+}
+# Morning briefing: first activity of the day, after BRIEF_HOUR.
+BRIEF_HOUR = 5
+BRIEF_POLL_MS = 60_000
+BRIEF_IDLE_MAX = 120  # seconds since last keyboard/mouse input = "you're here"
+# After the morning briefing, news updates every NEWS_GAP_S, NEWS_PER_DAY in all.
+NEWS_PER_DAY = 3
+NEWS_GAP_S = 4 * 3600
+NEWS_UPDATE_COUNT = 3  # items in a later update (the morning one has 5)
+STREAM_FRAME_S = 0.045  # redraw streamed text at most ~22 times a second
+
+
+def idle_seconds() -> float:
+    """Seconds since the last keyboard or mouse input anywhere."""
+    return osplat.idle_seconds()
+
+
+def cc_find_window(pids: list[int]) -> int:
+    """Visible top-level window of the nearest ancestor that owns one.
+
+    `pids` is the hook's parent chain (claude, shell, ..., terminal app), so
+    the first owner found is the terminal or editor the session runs in.
+    """
+    if not osplat.IS_WINDOWS:
+        return osplat.find_window_for_pids(pids)
+    user32 = ctypes.windll.user32
+    owners: dict[int, int] = {}
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+    def visit(hwnd: int, _lparam: int) -> bool:
+        if (user32.IsWindowVisible(hwnd) and not user32.GetWindow(hwnd, 4)
+                and user32.GetWindowTextLengthW(hwnd)):  # unowned, has a title
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            owners.setdefault(pid.value, hwnd)
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return next((owners[p] for p in pids if p in owners), 0)
+
+
+def tool_caption(name: str, args: dict) -> str:
+    """Short, friendly caption for a tool Claude is running."""
+    def short(text: str, n: int = 28) -> str:
+        text = " ".join(str(text).split())
+        return text if len(text) <= n else text[:n - 1] + "…"
+
+    def file_name(path: str) -> str:
+        return short(str(path).replace("\\", "/").rsplit("/", 1)[-1], 24)
+
+    low = name.lower()
+    if name == "WebSearch":
+        q = args.get("query")
+        return f"Searching “{short(q)}”" if q else "Searching the web"
+    if name == "WebFetch":
+        url = str(args.get("url", ""))
+        host = re.sub(r"^https?://(www\.)?", "", url).split("/", 1)[0]
+        return f"Reading {short(host)}" if host else "Reading a page"
+    if name == "Read":
+        f = args.get("file_path")
+        return f"Reading {file_name(f)}" if f else "Reading a file"
+    if name in ("Edit", "Write"):
+        f = args.get("file_path")
+        verb = "Editing" if name == "Edit" else "Writing"
+        return f"{verb} {file_name(f)}" if f else f"{verb} a file"
+    if name in ("Glob", "Grep"):
+        pat = args.get("pattern")
+        return f"Looking for {short(pat, 22)}" if pat else "Looking through files"
+    if name in ("PowerShell", "Bash"):
+        return "Running a command"
+    if name == "ToolSearch":
+        return "Picking the right tool"
+    if "gmail" in low:
+        return "Checking Gmail"
+    if "docs" in low:
+        return "Opening Claude Docs"
+    return f"Using {short(name.split('__')[-1], 20)}"
+
+
+GAZE_HOLD_SECONDS = 4  # pointer still this long: eyes drift back to center
+GAZE_DEADZONE = 7  # sprite pixels around the eyes where it looks straight on
+CARET_GAP = 6  # hint text starts after the blinking caret, never on top of it
+CARET = dict(insertbackground="#ECEAE4", insertwidth=2,
+             insertontime=530, insertofftime=530)  # standard Windows blink
+TASKS_MAX_LIST_PX = 300
+HACKS_WIDTH = 380
+HACKS_MAX_LIST_PX = 420
+HACK_BAR_SEGMENTS = 48
+# Same colors as the hack-clock strip above the Claude Code prompt.
+HACK_FROM, HACK_TO, HACK_GLOW = "#8B5CF6", "#F0ABFC", "#FAF5FF"
+HACK_RED_FROM, HACK_RED_TO, HACK_RED_GLOW = "#F87171", "#DC2626", "#FFF1F2"
+HACK_DONE_FROM, HACK_DONE_TO, HACK_DONE_GLOW = "#10B981", "#6EE7B7", "#ECFDF5"
+HACK_TRACK = "#3B2A5C"
+HACK_GREEN = "#6EE7B7"
+POWERSHELL = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
+
+# Global hotkeys (Win32 RegisterHotKey)
+MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x1, 0x2, 0x4000
+VK_SPACE, VK_V = 0x20, 0x56
+WM_HOTKEY = 0x0312
+HOTKEY_TOGGLE, HOTKEY_TALK = 1, 2
+VK_S = 0x53
+HOTKEY_SHOT = 3
+VK_L = 0x4C
+HOTKEY_CONT = 4
+# Continuous voice (Ctrl+Alt+L): the mic stays open, each spoken command is
+# sent after a short pause, and speaking while the pet works stops it.
+CONT_SEND_MS = 900  # quiet time after a phrase before it is sent
+STOP_WORDS = re.compile(
+    r"^\W*(stop|stop it|wait|cancel|pause|hold on|enough|no|leave it|ruko|ruk jao|"
+    r"bas|bas karo|nahi|band karo)\W*$", re.I)
+STOP_IN_PARTIAL = re.compile(r"\b(stop|ruko|cancel)\b", re.I)
+# Whisper "hears" these in silence or noise; never treat them as commands.
+NOISE_PHRASES = {"", "you", "thank you", "thanks", "bye", "so", "uh", "um", "hmm",
+                 "thanks for watching", "thank you for watching", "subscribe",
+                 "please subscribe", "okay", "ok", "oh", "ah", "yeah"}
+HOLD_TO_TALK = 1.0  # seconds Ctrl+Alt+Space is held before listening starts
+
+
+def find_claude() -> str:
+    """Locate the Claude Code executable."""
+    found = osplat.find_claude()
+    if found:
+        return found
+    name = "claude.exe" if osplat.IS_WINDOWS else "claude"
+    return str(Path.home() / ".local" / "bin" / name)
+
+
+def claude_usage(result: dict, context: int = 0) -> dict:
+    """Tokens of one `claude -p` call from its result message.
+
+    "in" counts everything sent (fresh, cache writes and cache reads), "out"
+    what the model wrote, "context" the size of the last model call.
+    """
+    u = result.get("usage") or {}
+    sent = (u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+            + u.get("cache_read_input_tokens", 0))
+    window = max((m.get("contextWindow") or 0
+                  for m in (result.get("modelUsage") or {}).values()), default=0)
+    return {"in": sent, "out": u.get("output_tokens", 0),
+            "context": context or sent + u.get("output_tokens", 0), "window": window}
+
+
