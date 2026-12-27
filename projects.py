@@ -180,3 +180,158 @@ def readme_summary(path: Path) -> str:
     return ""
 
 
+def read_json(f: Path) -> dict:
+    try:
+        return json.loads(f.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return {}
+
+
+def requirements(path: Path) -> list[str]:
+    names: list[str] = []
+    f = path / "requirements.txt"
+    if f.is_file():
+        try:
+            for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = re.match(r"\s*([A-Za-z0-9_.\-]+)", line)
+                if m and not line.strip().startswith("#"):
+                    names.append(m.group(1).lower())
+        except OSError:
+            pass
+    f = path / "pyproject.toml"
+    if f.is_file():
+        try:
+            text = f.read_text(encoding="utf-8", errors="replace")
+            block = re.search(r"dependencies\s*=\s*\[(.*?)\]", text, re.S)
+            if block:
+                names += [m.lower() for m in re.findall(r"\"([A-Za-z0-9_.\-]+)", block.group(1))]
+        except OSError:
+            pass
+    return names
+
+
+def find_venv(*dirs: Path) -> Path | None:
+    for d in dirs:
+        for name in (".venv", "venv", "env"):
+            if osplat.IS_WINDOWS:
+                act = d / name / "Scripts" / "Activate.ps1"
+            else:
+                act = d / name / "bin" / "activate"
+            if act.is_file():
+                return act
+    return None
+
+
+def app_module(path: Path, marker: str) -> str | None:
+    """'main:app' style module for the first file that creates `marker`."""
+    for rel in ("main.py", "app.py", "server.py", "api.py", "app/main.py",
+                "src/main.py", "app/app.py"):
+        f = path / rel
+        try:
+            if f.is_file() and marker in f.read_text(encoding="utf-8", errors="replace"):
+                return rel[:-3].replace("/", ".") + ":app"
+        except OSError:
+            continue
+    return None
+
+
+def dev_command(path: Path, root: Path) -> tuple[str, list[str]] | None:
+    """(command, tech words) to start this folder's dev server, if it has one."""
+    pkg = read_json(path / "package.json") if (path / "package.json").is_file() else None
+    if pkg is not None:
+        scripts = pkg.get("scripts") or {}
+        deps = list((pkg.get("dependencies") or {})) + list((pkg.get("devDependencies") or {}))
+        tech = [d for d in deps if not d.startswith("@types/")][:14]
+        runner = ("pnpm" if (path / "pnpm-lock.yaml").exists()
+                  else "yarn" if (path / "yarn.lock").exists() else "npm")
+        script = next((s for s in ("dev", "start", "serve", "develop") if s in scripts), None)
+        if not script:
+            return None
+        cmd = f"{runner} run {script}" if runner == "npm" and script != "start" else (
+            f"{runner} start" if script == "start" else f"{runner} {script}")
+        if not (path / "node_modules").is_dir():
+            cmd = f"{runner} install && {cmd}"
+        return cmd, tech
+    reqs = requirements(path)
+    if not reqs and not any((path / f).is_file() for f in ("manage.py", "main.py", "app.py")):
+        return None
+    venv = find_venv(path, root)
+    pre = f". '{venv}' && " if venv else ""
+    if (path / "manage.py").is_file():
+        return pre + "python manage.py runserver", reqs[:14]
+    if "streamlit" in reqs:
+        for f in ("app.py", "main.py", "streamlit_app.py"):
+            if (path / f).is_file():
+                return pre + f"streamlit run {f}", reqs[:14]
+    if {"fastapi", "uvicorn"} & set(reqs):
+        mod = app_module(path, "FastAPI(")
+        if mod:
+            return pre + f"uvicorn {mod} --reload", reqs[:14]
+    if "flask" in reqs:
+        for f in ("app.py", "main.py", "run.py", "server.py"):
+            if (path / f).is_file():
+                return pre + f"python {f}", reqs[:14]
+    return None
+
+
+def describe(path: Path, root: Path) -> dict:
+    names = {p.name for p in path.iterdir()}
+    pkg = read_json(path / "package.json") if "package.json" in names else {}
+    summary = readme_summary(path) or useful(str(pkg.get("description") or ""))
+    if not summary and "index.html" in names:
+        try:
+            m = re.search(r"<title>(.*?)</title>", (path / "index.html").read_text(
+                encoding="utf-8", errors="replace")[:4000], re.S | re.I)
+            summary = m.group(1).strip() if m else ""
+        except OSError:
+            pass
+    servers, tech = [], set(requirements(path))
+    for sub in [path] + sorted(path / n for n in names
+                               if n.lower() in SUBAPPS and (path / n).is_dir()):
+        found = dev_command(sub, path)
+        if found:
+            cmd, sub_tech = found
+            servers.append({"dir": str(sub), "cmd": cmd,
+                            "label": sub.name if sub != path else "dev"})
+            tech.update(sub_tech)
+        if sub != path and not summary:
+            summary = readme_summary(sub) or useful(str(
+                read_json(sub / "package.json").get("description") or ""))
+    if not summary:  # fall back to what the folder holds
+        summary = "files: " + ", ".join(sorted(n for n in names if not n.startswith("."))[:10])
+    try:
+        mtime = max((p.stat().st_mtime for p in path.iterdir()), default=path.stat().st_mtime)
+    except OSError:
+        mtime = 0.0
+    return {"name": path.name, "path": str(path),
+            "folder": str(path.parent.relative_to(root)) if path.parent != root else "",
+            "summary": re.sub(r"\s+", " ", summary)[:220],
+            "tech": sorted(tech)[:14], "servers": servers[:3], "mtime": mtime}
+
+
+def scan(roots: list[Path] = ROOTS) -> list[dict]:
+    projects: list[dict] = []
+
+    def walk(path: Path, root: Path, depth: int) -> None:
+        try:
+            names = {p.name for p in path.iterdir()}
+        except OSError:
+            return
+        category = re.match(r"\d\d ", path.name)  # "02 Startup Projects" etc.
+        if depth and not category and is_project(path, names):
+            projects.append(describe(path, root))
+            return
+        if depth >= MAX_DEPTH:
+            return
+        for n in sorted(names):
+            sub = path / n
+            if n in SKIP or n.startswith((".", "~$")) or not sub.is_dir():
+                continue
+            walk(sub, root, depth + 1)
+
+    for root in roots:
+        if root.is_dir():
+            walk(root, root, 0)
+    return projects
+
+
