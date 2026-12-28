@@ -4422,3 +4422,232 @@ class ClaudePet:
             self.cancel_listening()
             self.fx.hide(self.bar)
 
+    # ---------- focus timer ----------
+    def build_focus(self) -> None:
+        self.ring = FocusRing(self.root, TRANSPARENT, round(SPRITE_PX * 0.64),
+                              max(2, round(2 * DPI_SCALE)),
+                              (self.font[0], 8, "bold"), PANEL_BG, PANEL_FG)
+        self.ring.bind_click(self.toggle_tasks)
+        self.glow = EdgeGlow(self.root, band=round(74 * DPI_SCALE))
+        self.place_ring()
+        if self.focus and self.focus.get("end", 0) > time.time():
+            self.ring.show()  # resume a session that was running at quit
+            if self.focus.get("mode") == "focus":
+                self.glow.show()
+            self.root.after(50, self.root.lift)
+        elif self.focus:
+            self.focus = None
+            self.save_focus()
+
+    def place_ring(self) -> None:
+        for ring in (self.ring, getattr(self, "usage_ring", None)):
+            if ring:
+                ring.place(self.root.winfo_x() + SWAY_ROOM + SPRITE_PX / 2,
+                           self.root.winfo_y() + HOP_ROOM + SPRITE_PX / 2)
+
+    def focusing(self) -> bool:
+        return bool(self.focus and self.focus.get("mode") == "focus")
+
+    def save_focus(self) -> None:
+        if self.focus:
+            self.state["focus"] = self.focus
+        else:
+            self.state.pop("focus", None)
+        save_state(self.state)
+
+    # focus length: menu presets, the tasks panel stepper, or type any number
+    @staticmethod
+    def clamp_focus(minutes: object, fallback: int = FOCUS_SECONDS // 60) -> int:
+        try:
+            value = int(str(minutes).strip())
+        except ValueError:
+            value = fallback
+        return max(FOCUS_MIN_MINUTES, min(FOCUS_MAX_MINUTES, value))
+
+    def focus_minutes(self) -> int:
+        return self.focus_min_var.get()
+
+    def focus_menu_label(self) -> str:
+        return f"Focus timer ({self.focus_minutes()} min)"
+
+    def set_focus_minutes(self, minutes: object) -> None:
+        value = self.clamp_focus(minutes, self.focus_minutes())
+        self.focus_min_var.set(value)
+        self.state["focus_minutes"] = value
+        save_state(self.state)
+        self.update_focus_len()
+
+    def step_focus_minutes(self, direction: int) -> None:
+        """- / +: 1 minute steps up to 10, then 5 minute steps."""
+        m = self.focus_minutes()
+        if direction > 0:
+            m = m + 1 if m < 10 else (m // 5 + 1) * 5
+        else:
+            m = m - 1 if m <= 10 else math.ceil(m / 5 - 1) * 5
+        self.set_focus_minutes(m)
+
+    def update_focus_len(self) -> None:
+        self.focus_len.configure(text=f"{self.focus_minutes()} min")
+
+    def edit_focus_minutes(self) -> None:
+        """Swap the minutes label for a small entry to type any length."""
+        if self.editing_focus_len:
+            return
+        self.editing_focus_len = True
+        self.focus_len_entry.delete(0, "end")
+        self.focus_len_entry.insert(0, str(self.focus_minutes()))
+        self.focus_len_entry.pack(side="right", before=self.focus_len, ipady=1)
+        self.focus_len.pack_forget()
+        self.focus_len_entry.focus_force()
+        self.focus_len_entry.select_range(0, "end")
+
+    def commit_focus_minutes(self, save: bool = True) -> None:
+        if not self.editing_focus_len:
+            return
+        self.editing_focus_len = False
+        text = self.focus_len_entry.get().lower().replace("min", "").strip()
+        if save and text:
+            self.set_focus_minutes(text)
+        self.focus_len.pack(side="right", before=self.focus_len_entry)
+        self.focus_len_entry.pack_forget()
+
+    def focus_note(self, text: str) -> None:
+        self.set_bubble(text, "info")
+        self.tool_tag.configure(text="Focus")
+        self.show_bubble()
+
+    def custom_focus_minutes(self) -> None:
+        """Menu "Custom...": open the tasks panel with the length ready to type."""
+        if self.focus:
+            self.focus_note("Stop the running session to change its length.")
+            return
+        if not self.tasks.pending():
+            self.focus_note("Add a task first, then set the focus length "
+                            "in the tasks panel.")
+            return
+        if not self.fx.shown(self.tasks_win):
+            self.toggle_tasks()
+        self.root.after(120, self.edit_focus_minutes)
+
+    def focus_menu(self) -> None:
+        """Menu entry: stop a running session, else open tasks to pick one."""
+        if self.focus:
+            self.stop_focus()
+        elif not self.fx.shown(self.tasks_win):
+            self.toggle_tasks()
+
+    def start_focus(self, task_id: str) -> None:
+        task = next((t for t in self.tasks.items if t["id"] == task_id), None)
+        if not task:
+            return
+        self.commit_focus_minutes()
+        minutes = self.focus_minutes()
+        now = time.time()
+        self.focus = {"mode": "focus", "task_id": task["id"],
+                      "text": task["text"], "start": now, "minutes": minutes,
+                      "end": now + minutes * 60}
+        self.save_focus()
+        self.guard.since, self.guard.level, self.guard.snooze_until = None, 0, 0
+        self.place_ring()
+        self.ring.show()
+        self.glow.show()
+        self.root.lift()
+        self.render_tasks()
+        self.happy_until = time.time() + 1.5
+        self.remind(f"🎯 **Focus: {task['text']}**\n"
+                    f"{minutes} minute{'s' if minutes != 1 else ''}, starting now. "
+                    "I'll keep distractions away.", auto_hide=6)
+
+    def stop_focus(self) -> None:
+        if not self.focus:
+            return
+        was_break = self.focus.get("mode") == "break"
+        self.focus = None
+        self.save_focus()
+        self.ring.hide()
+        self.glow.hide()
+        self.render_tasks()
+        if not was_break:
+            self.set_bubble("Focus timer stopped.", "info")
+            self.tool_tag.configure(text="Focus")
+            self.show_bubble()
+            self.reminder_hide_job = self.root.after(
+                3000, lambda: self.fx.hide(self.bubble))
+
+    def finish_focus(self) -> None:
+        """Session done: celebrate, then a 5 minute break."""
+        assert self.focus is not None
+        task_id, text = self.focus["task_id"], self.focus["text"]
+        minutes = self.focus.get("minutes") or round(
+            (self.focus["end"] - self.focus["start"]) / 60)
+        hack = self.hack_event(hackmode.active_id(self.hack_data))
+        if hack and text.startswith("⚡ "):
+            ws = self.hack_ws(hack)
+            ws["focus_minutes"] = ws.get("focus_minutes", 0) + minutes
+            ws["sprints"] = ws.get("sprints", 0) + 1
+            self.save_hack_data()
+        today = time.strftime("%Y-%m-%d")
+        if self.state.get("focus_day") != today:
+            self.state["focus_day"], self.state["focus_count"] = today, 0
+        self.state["focus_count"] = self.state.get("focus_count", 0) + 1
+        count = self.state["focus_count"]
+        now = time.time()
+        self.focus = {"mode": "break", "task_id": task_id, "text": text,
+                      "start": now, "end": now + BREAK_SECONDS}
+        self.save_focus()
+        self.glow.celebrate()
+        self.ring.burst()
+        self.render_tasks()
+        for i, delay in enumerate((0, 520, 1040)):
+            self.root.after(delay, lambda h=(7 - i) * ZOOM: self.start_hop(0.45, h))
+        rounds = f"{count} focus session{'s' if count != 1 else ''} today. "
+        open_task = any(t["id"] == task_id and not t["done"]
+                        for t in self.tasks.items)
+        actions = [("Mark done", lambda: self.toggle_task(task_id))] if open_task else []
+        actions.append(("Skip break", self.end_break))
+        self.remind(f"🎉 **{minutes} minute{'s' if minutes != 1 else ''} done!** "
+                    f"Great work on **{text}**.\n"
+                    f"{rounds}Take a 5 minute break: stretch, drink some water.",
+                    actions, speak="Nice work! Focus session done. "
+                                   "Take a five minute break.")
+        self.happy_until = time.time() + 4
+
+    def end_break(self) -> None:
+        if not self.focus:
+            return
+        task_id, text = self.focus["task_id"], self.focus["text"]
+        self.focus = None
+        self.save_focus()
+        self.ring.hide()
+        self.render_tasks()
+        still_open = any(t["id"] == task_id and not t["done"]
+                         for t in self.tasks.items)
+        actions = [("Start focus", lambda: self.start_focus(task_id))] if still_open else []
+        actions.append(("Open tasks", self.toggle_tasks))
+        self.remind("☕ **Break's over.** Ready for another round"
+                    + (f" on **{text}**?" if still_open else "?"),
+                    actions, speak="Break is over. Ready for another round?")
+
+    def update_focus(self, now: float) -> None:
+        """Per frame: ring progress, glow breathing, confetti, session end."""
+        self.glow.step(now)
+        self.ring.step(now)
+        if not self.focus:
+            return
+        left = self.focus["end"] - time.time()
+        if left <= 0:
+            if self.focus["mode"] == "focus":
+                self.finish_focus()
+            else:
+                self.end_break()
+            return
+        total = self.focus["end"] - self.focus["start"]
+        on_break = self.focus["mode"] == "break"
+        secs = math.ceil(left)
+        clock = f"{secs // 60}:{secs % 60:02d}"
+        self.ring.set(1 - left / total, clock, on_break)
+        if self.fx.shown(self.tasks_win):
+            label = self.focus_text(clock)
+            if self.focus_label.cget("text") != label:
+                self.focus_label.configure(text=label)
+
