@@ -5315,3 +5315,218 @@ class ClaudePet:
             self.fx.hide(self.bubble)
             self.unread = True
 
+    # ---------- voice: live speech to text ----------
+    # Spoken words stream into the ask box as you talk. Nothing is sent
+    # until you press Enter, so you can review or edit the text first.
+    def talk(self) -> None:
+        """Open the box and start listening (global hotkey / menu)."""
+        if not self.fx.shown(self.bar):
+            self.show_bar()
+        if not self.listening:
+            self.toggle_listen()
+
+    def toggle_listen(self) -> None:
+        if self.listening:
+            self.stop_listening()
+            return
+        if self.finishing:
+            return
+        if self.cont:  # the box mic and continuous voice share the mic
+            self.stop_continuous()
+        if LiveListener is None:
+            self.status("Voice needs the pet's .venv (faster-whisper, sounddevice).",
+                        "error")
+            return
+        self.stop_speaking()
+        self.listening = True
+        self.voice_used = True
+        self.voice_base = self.entry_text().rstrip()
+        self.listen_gen += 1
+        gen = self.listen_gen
+        self.mic_btn.configure(fg=RED)
+        self.placeholder.configure(text="Starting mic…")
+        self.listener = LiveListener(
+            on_text=lambda f, p: self.post(lambda: self.show_heard(gen, f, p)),
+            on_error=lambda m: self.post(lambda: self.listen_error(gen, m)),
+            on_ready=lambda: self.post(lambda: self.mic_ready(gen)),
+            on_done=lambda: self.post(lambda: self.listen_done(gen)),
+            on_phrase=(lambda: self.post(lambda: self.wake_phrase(gen)))
+            if self.wake_session else None)
+        self.listener.start()
+
+    def mic_ready(self, gen: int) -> None:
+        if gen == self.listen_gen and self.listening:
+            self.placeholder.configure(text="Listening… speak now")
+
+    def show_heard(self, gen: int, final: str, partial: str) -> None:
+        if gen != self.listen_gen:
+            return
+        text = " ".join(t for t in (self.voice_base, final, partial) if t)
+        self.set_entry(text)
+
+    def listen_error(self, gen: int, message: str) -> None:
+        if gen == self.listen_gen:
+            self.send_pending = False
+            self.status(message, "error")
+            self.start_shake()
+
+    def stop_listening(self) -> None:
+        """Stop the mic; the last words are transcribed, then listen_done runs."""
+        if self.listener:
+            self.listener.stop()
+            self.listener = None
+            self.finishing = True
+            self.placeholder.configure(text="Finishing…")
+        self.listening = False
+        self.mic_btn.configure(fg=MUTED)
+
+    def cancel_listening(self) -> None:
+        """Stop the mic and ignore anything still being transcribed."""
+        self.stop_listening()
+        self.listen_gen += 1
+        self.finishing = False
+        self.send_pending = False
+        self.wake_session = False
+        self.placeholder.configure(text=f"Ask {self.provider_name()}…")
+
+    def listen_done(self, gen: int) -> None:
+        if gen != self.listen_gen:
+            return
+        self.listening = False
+        self.finishing = False
+        self.listener = None
+        self.wake_session = False
+        self.mic_btn.configure(fg=MUTED)
+        self.placeholder.configure(text=f"Ask {self.provider_name()}…")
+        self.update_placeholder()
+        if self.send_pending:  # Enter was pressed while still listening
+            self.send_pending = False
+            self.on_enter(None)
+
+    # ---------- voice: text to speech ----------
+    def is_speaking(self) -> bool:
+        return self.speak_proc is not None and self.speak_proc.poll() is None
+
+    def speak(self, text: str) -> None:
+        self.stop_speaking()
+        try:
+            self.speak_proc = osplat.speak(speech_text(text))
+            if self.speak_proc is None:
+                self.status("Speech is not available on this PC.", "error")
+        except OSError as exc:
+            self.status(f"Speech failed: {exc}", "error")
+
+    def speak_after(self, text: str, gen: int) -> None:
+        """Speak once the current sentence (the spoken plan) is done, unless a
+        new request started meanwhile."""
+        if gen != self.work_gen:
+            return
+        if self.is_speaking():
+            self.root.after(150, lambda: self.speak_after(text, gen))
+            return
+        self.speak(text)
+
+    def stop_speaking(self) -> None:
+        osplat.stop_speaking(self.speak_proc)
+        self.speak_proc = None
+
+    # ---------- global hotkeys ----------
+    def start_hotkeys(self) -> None:
+        if osplat.IS_WINDOWS:
+            threading.Thread(target=self.hotkey_loop, daemon=True).start()
+            return
+        self.bind_local_hotkeys()
+        self._linux_hotkeys = osplat.Hotkeys(
+            {"space": self.hotkey_space, "v": self.talk, "s": self.snip,
+             "l": self.toggle_continuous}, self.post)
+        self._linux_hotkeys.start()
+
+    def bind_local_hotkeys(self) -> None:
+        """In-app shortcuts. Used on Linux; Wayland cannot grab keys globally."""
+        binds = (("<Control-Alt-space>", self.hotkey_space),
+                 ("<Control-Alt-v>", self.talk),
+                 ("<Control-Alt-V>", self.talk),
+                 ("<Control-Alt-s>", self.snip),
+                 ("<Control-Alt-S>", self.snip),
+                 ("<Control-Alt-l>", self.toggle_continuous),
+                 ("<Control-Alt-L>", self.toggle_continuous),
+                 ("<Control-m>", self.toggle_listen),
+                 ("<Control-M>", self.toggle_listen))
+        for seq, fn in binds:
+            self.root.bind_all(seq, lambda _e, f=fn: f() or "break")
+
+    def hotkey_loop(self) -> None:
+        if not osplat.IS_WINDOWS:
+            return
+        user32 = ctypes.windll.user32
+        mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT
+        actions = {HOTKEY_TOGGLE: self.hotkey_space, HOTKEY_TALK: self.talk,
+                   HOTKEY_SHOT: self.snip, HOTKEY_CONT: self.toggle_continuous}
+        user32.RegisterHotKey(None, HOTKEY_TOGGLE, mods, VK_SPACE)
+        user32.RegisterHotKey(None, HOTKEY_TALK, mods, VK_V)
+        user32.RegisterHotKey(None, HOTKEY_SHOT, mods, VK_S)
+        user32.RegisterHotKey(None, HOTKEY_CONT, mods, VK_L)
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY and msg.wParam in actions:
+                self.post(actions[msg.wParam])
+
+    def hotkey_space(self) -> None:
+        """Ctrl+Alt+Space: tap to show or hide the box, hold to talk.
+
+        The box appears on key down, so a tap feels instant. A short press
+        on an already-open box hides it; holding for HOLD_TO_TALK seconds
+        starts listening instead.
+        """
+        if getattr(self, "space_held", False):
+            return
+        self.space_held = True
+        was_shown = self.fx.shown(self.bar)
+        if not was_shown:
+            self.show_bar()
+        typed_before = self.entry_text()
+
+        def watch() -> None:
+            start = time.time()
+            if not osplat.IS_WINDOWS:
+                self.post(lambda: self.space_done(False, was_shown, typed_before))
+                return
+            key = ctypes.windll.user32.GetAsyncKeyState
+            while key(VK_SPACE) & 0x8000:
+                if time.time() - start >= HOLD_TO_TALK:
+                    self.post(lambda: self.space_done(True, was_shown, typed_before))
+                    return
+                time.sleep(0.03)
+            self.post(lambda: self.space_done(False, was_shown, typed_before))
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    def space_done(self, held: bool, was_shown: bool, typed_before: str) -> None:
+        self.space_held = False
+        # Key repeats while holding can leak spaces into the box; drop them.
+        now = self.entry_text()
+        if now != typed_before and now.startswith(typed_before) \
+                and not now[len(typed_before):].strip():
+            self.set_entry(typed_before)
+        if held:
+            self.talk()
+        elif was_shown:
+            self.hide_all()
+
+    def quit(self) -> None:
+        self.count_keys(save=True)
+        self.key_counter.stop()
+        self.stop_continuous()
+        if self.wake:
+            self.wake.stop()
+        self.cancel_listening()
+        self.stop_speaking()
+        self.root.destroy()
+
+    def run(self) -> None:
+        self.root.mainloop()
+
+
+if __name__ == "__main__":
+    os.chdir(WORK_DIR)
+    ClaudePet().run()
