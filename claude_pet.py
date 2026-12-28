@@ -2419,3 +2419,239 @@ class ClaudePet:
         """(note, tokens used, error) from the cheapest model, no tools."""
         return self.cheap_call(chatlog.SUMMARY_PROMPT, text)
 
+    def cheap_call(self, system: str, text: str) -> tuple[str | None, dict, str]:
+        """One stateless request to the cheapest model, no tools (any thread)."""
+        if self.provider != "claude":
+            used: dict = {}
+            reply = providers.one_shot(
+                self.provider, system, text, "low",
+                self.groq_model_var.get(), self.state.get("gemini_model", ""),
+                usage_out=used)
+            return reply, used, "no reply"
+        cmd = [self.claude, "-p", "--model", MODEL, "--effort", "low",
+               "--output-format", "json", "--tools", "", "--strict-mcp-config",
+               "--setting-sources", "", "--disable-slash-commands",
+               "--no-session-persistence", "--system-prompt", system]
+        try:
+            out = subprocess.run(cmd, input=text, capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace", timeout=180,
+                                 cwd=WORK_DIR, **osplat.popen_kwargs(),
+                                 env={**os.environ, "CLAUDE_PET_CHILD": "1"})
+            data = json.loads(out.stdout or "{}")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return None, {}, str(exc)
+        if data.get("is_error") or not data.get("result"):
+            return None, {}, str(data.get("result") or out.stderr.strip()[-300:]
+                                 or "no reply")
+        return data["result"], claude_usage(data), ""
+
+    # ---------- tasks panel ----------
+    def build_tasks(self) -> None:
+        self.tasks_win, inner = self.popup()
+        header = tk.Frame(inner, bg=PANEL_BG)
+        header.pack(fill="x", padx=12, pady=(10, 6))
+        tk.Label(header, text="Tasks", bg=PANEL_BG, fg=ACCENT,
+                 font=self.font_bold).pack(side="left")
+        self.tasks_count = tk.Label(header, text="", bg=PANEL_BG, fg=MUTED,
+                                    font=self.font_small)
+        self.tasks_count.pack(side="left", padx=8)
+        self.icon_button(header, "✕", lambda: self.fx.hide(self.tasks_win),
+                         side="right")
+        self.icon_button(header, "Clear done", self.clear_done, side="right")
+
+        self.focus_strip = tk.Frame(inner, bg=INPUT_BG)
+        self.focus_label = tk.Label(self.focus_strip, text="", bg=INPUT_BG,
+                                    fg=PANEL_FG, font=self.font_small,
+                                    anchor="w", justify="left",
+                                    wraplength=TASKS_WIDTH - 70)
+        self.focus_label.pack(side="left", fill="x", expand=True, padx=8, pady=5)
+        self.focus_stop = tk.Label(self.focus_strip, text="Stop", bg=INPUT_BG,
+                                   fg=MUTED, font=self.font_small,
+                                   cursor="hand2", padx=8)
+        self.focus_stop.pack(side="right", padx=4)
+        self.focus_stop.bind("<Enter>", lambda _e: self.focus_stop.configure(fg=RED_SOFT))
+        self.focus_stop.bind("<Leave>", lambda _e: self.focus_stop.configure(fg=MUTED))
+        self.focus_stop.bind("<Button-1>", lambda _e: self.stop_focus())
+        # hint + focus length stepper:  Hover a task, press ▶ Start   − 25 min +
+        self.focus_hint = tk.Frame(inner, bg=PANEL_BG)
+        tk.Label(self.focus_hint, text="Hover a task, press ▶ Start to focus",
+                 bg=PANEL_BG, fg=MUTED, font=self.font_small,
+                 anchor="w").pack(side="left")
+        self.icon_button(self.focus_hint, "+",
+                         lambda: self.step_focus_minutes(1), side="right")
+        self.focus_len = tk.Label(self.focus_hint, bg=PANEL_BG, fg=ACCENT,
+                                  font=self.font_small, cursor="xterm")
+        self.focus_len.pack(side="right")
+        self.focus_len.bind("<Button-1>", lambda _e: self.edit_focus_minutes())
+        self.focus_len_entry = tk.Entry(self.focus_hint, width=4, bg=INPUT_BG,
+                                        fg=PANEL_FG, relief="flat", **CARET,
+                                        font=self.font_small, justify="center",
+                                        highlightthickness=0,
+                                        selectbackground=ACCENT_DARK)
+        self.focus_len_entry.bind("<Return>", lambda _e: self.commit_focus_minutes())
+        self.focus_len_entry.bind("<FocusOut>", lambda _e: self.commit_focus_minutes())
+        self.focus_len_entry.bind("<Escape>", lambda _e: self.commit_focus_minutes(False))
+        self.editing_focus_len = False
+        self.focus_len_minus = self.icon_button(
+            self.focus_hint, "−", lambda: self.step_focus_minutes(-1), side="right")
+        self.update_focus_len()
+
+        add = tk.Frame(inner, bg=INPUT_BG)
+        self.task_add_frame = add
+        add.pack(fill="x", padx=12, pady=(0, 8))
+        tk.Label(add, text="+", bg=INPUT_BG, fg=ACCENT,
+                 font=(self.font[0], 12, "bold")).pack(side="left", padx=(8, 4))
+        self.task_entry = tk.Entry(add, bg=INPUT_BG, fg=PANEL_FG, relief="flat",
+                                   font=self.font, **CARET,
+                                   highlightthickness=0,
+                                   selectbackground=ACCENT_DARK)
+        self.task_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        self.task_hint = tk.Label(add, text="Add a task…   (@5pm sets a time)",
+                                  bg=INPUT_BG, fg=MUTED, font=self.font)
+        self.task_hint.place(x=30 + CARET_GAP, rely=0.5, anchor="w")
+        self.task_hint.bind("<Button-1>", lambda _e: self.task_entry.focus_force())
+        self.task_entry.bind("<KeyRelease>", lambda _e: self.update_task_hint())
+        self.task_entry.bind("<Return>", lambda _e: self.add_from_entry())
+        self.task_entry.bind("<Escape>", lambda _e: self.fx.hide(self.tasks_win))
+
+        holder = tk.Frame(inner, bg=PANEL_BG)
+        holder.pack(fill="both", expand=True, padx=6, pady=(0, 10))
+        self.task_canvas = tk.Canvas(holder, bg=PANEL_BG, highlightthickness=0,
+                                     width=TASKS_WIDTH, height=40)
+        self.task_canvas.pack(fill="both", expand=True)
+        self.task_list = tk.Frame(self.task_canvas, bg=PANEL_BG)
+        self.task_canvas.create_window(0, 0, window=self.task_list, anchor="nw",
+                                       width=TASKS_WIDTH)
+        self.task_canvas.bind("<MouseWheel>", self.scroll_tasks)
+        self.render_tasks()
+
+    def scroll_tasks(self, event: tk.Event) -> None:
+        self.task_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def update_task_hint(self) -> None:
+        if self.task_entry.get():
+            self.task_hint.place_forget()
+        else:
+            self.task_hint.place(x=30 + CARET_GAP, rely=0.5, anchor="w")
+
+    def render_tasks(self) -> None:
+        for child in self.task_list.winfo_children():
+            child.destroy()
+        items = self.tasks.ordered()
+        left = len(self.tasks.pending())
+        self.tasks_count.configure(
+            text=f"{left} left" if left else ("all done" if items else ""))
+        if not items:
+            tk.Label(self.task_list, text="Nothing to do. Add your first task above.",
+                     bg=PANEL_BG, fg=MUTED, font=self.font, pady=14
+                     ).pack(fill="x")
+        self.render_focus_strip()
+        now = time.strftime("%H:%M")
+        for task in items:
+            self.task_row(task, now)
+        self.task_list.update_idletasks()
+        height = min(self.task_list.winfo_reqheight(), TASKS_MAX_LIST_PX)
+        self.task_canvas.configure(height=height,
+                                   scrollregion=(0, 0, TASKS_WIDTH,
+                                                 self.task_list.winfo_reqheight()))
+        if self.fx.shown(self.tasks_win):
+            self.place_popups()
+
+    def task_row(self, task: dict, now: str) -> None:
+        done = task["done"]
+        row = tk.Frame(self.task_list, bg=PANEL_BG, cursor="hand2")
+        row.pack(fill="x", padx=4, pady=1)
+        check = tk.Label(row, text="✓" if done else "○", width=2,
+                         bg=PANEL_BG, fg=ACCENT if done else MUTED,
+                         font=(self.font[0], 12, "bold" if done else "normal"))
+        check.pack(side="left", padx=(4, 2), pady=4)
+        font = tkfont.Font(family=self.font[0], size=self.font[1],
+                           overstrike=done)
+        text = tk.Label(row, text=task["text"], bg=PANEL_BG,
+                        fg=MUTED if done else PANEL_FG, font=font,
+                        wraplength=TASKS_WIDTH - 120, justify="left", anchor="w")
+        text.pack(side="left", fill="x", expand=True, pady=4)
+        text.font_ref = font  # keep the font alive with the label
+        delete = tk.Label(row, text="✕", bg=PANEL_BG, fg=PANEL_BG,
+                          font=self.font_small, cursor="hand2", padx=6)
+        delete.pack(side="right")
+        widgets = [row, check, text, delete]
+        start = None
+        focused = bool(self.focus and self.focus.get("mode") == "focus"
+                       and self.focus.get("task_id") == task["id"])
+        if focused:
+            check.configure(text="◎", fg=ACCENT)
+        elif not done:
+            start = tk.Label(row, text="▶ Start", bg=PANEL_BG, fg=PANEL_BG,
+                             font=self.font_small, cursor="hand2", padx=6)
+            start.pack(side="right")
+            start.bind("<Button-1>", lambda _e, i=task["id"]: self.start_focus(i))
+            widgets.append(start)
+        if task.get("due") and not done:
+            overdue = task["due"] <= now and task.get("due_day") == time.strftime("%Y-%m-%d")
+            label = time.strftime("%I:%M %p", time.strptime(task["due"], "%H:%M")).lstrip("0")
+            chip = tk.Label(row, text=label, bg=INPUT_BG,
+                            fg=RED_SOFT if overdue else MUTED,
+                            font=self.font_small, padx=6)
+            chip.pack(side="right", padx=4)
+            widgets.append(chip)
+
+        def hover(on: bool) -> None:
+            bg = HOVER_BG if on else PANEL_BG
+            for w in (row, check, text, delete):
+                w.configure(bg=bg)
+            delete.configure(fg=MUTED if on else bg)
+            if start:
+                start.configure(bg=bg, fg=ACCENT if on else bg)
+
+        for w in widgets:
+            w.bind("<Enter>", lambda _e: hover(True))
+            w.bind("<Leave>", lambda _e: hover(False))
+            w.bind("<MouseWheel>", self.scroll_tasks)
+        for w in (row, check, text):
+            w.bind("<Button-1>", lambda _e, i=task["id"]: self.toggle_task(i))
+        delete.bind("<Button-1>", lambda _e, i=task["id"]: self.delete_task(i))
+
+    def toggle_tasks(self) -> None:
+        if self.fx.shown(self.tasks_win):
+            self.fx.hide(self.tasks_win)
+            return
+        self.fx.hide(self.bubble)
+        self.fx.hide(self.history)
+        self.fx.hide(self.hover)
+        self.fx.hide(self.hacks_win)
+        self.render_tasks()
+        self.place_popups()
+        self.fx.show(self.tasks_win, slide=1)
+        self.focus_input(self.tasks_win, self.task_entry)
+
+    def add_from_entry(self) -> None:
+        text = self.task_entry.get()
+        self.task_entry.delete(0, "end")
+        self.update_task_hint()
+        self.add_task(text, quiet=True)
+
+    def add_task(self, text: str, quiet: bool = False) -> None:
+        task = self.tasks.add(text)
+        if not task:
+            return
+        self.render_tasks()
+        self.start_hop(0.3, 3 * ZOOM)
+        if not quiet:
+            due = f" (due {task['due']})" if task.get("due") else ""
+            self.set_bubble(f"Added to your tasks: **{task['text']}**{due}",
+                            markdown=True,
+                            actions=[("Open tasks", self.toggle_tasks)])
+            self.tool_tag.configure(text="Tasks")
+            self.show_bubble()
+
+    def toggle_task(self, task_id: str) -> None:
+        task = self.tasks.toggle(task_id)
+        self.render_tasks()
+        if task and task["done"]:
+            self.happy_until = time.time() + 2
+            self.start_hop(0.45, 7 * ZOOM)
+            if not self.tasks.pending():
+                self.guard.snooze_until = 0
+                self.last_reminder = time.time()
+
