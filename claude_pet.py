@@ -3985,3 +3985,209 @@ class ClaudePet:
             self.speak("News update." if update
                        else head.split("\n", 1)[0].replace("*", ""))
 
+    def brief_followup(self) -> None:
+        """Continue in the briefing's chat so "tell me more about #2" works."""
+        if self.brief_session:
+            self.session_id = self.brief_session
+            self.state["session_id"] = self.session_id
+            self.state["last_used"] = time.time()
+            save_state(self.state)
+        self.show_bar()
+
+    # ---------- Claude Code alerts ----------
+    def cc_start_offset(self) -> int:
+        """Skip events from before the pet started; trim a big old file."""
+        try:
+            size = CC_EVENTS_FILE.stat().st_size
+        except OSError:
+            return 0
+        if size > 256 * 1024:
+            try:
+                CC_EVENTS_FILE.write_text("", encoding="utf-8")
+                return 0
+            except OSError:
+                pass
+        return size
+
+    def cc_poll(self) -> None:
+        try:
+            self.cc_read()
+            self.check_waiting()
+            if self.cc_queue and not self.busy:
+                self.cc_alert(self.cc_queue.pop(0))
+        finally:
+            self.root.after(CC_POLL_MS, self.cc_poll)
+
+    def cc_read(self) -> None:
+        try:
+            size = CC_EVENTS_FILE.stat().st_size
+        except OSError:
+            return
+        if size < self.cc_offset:  # file was trimmed
+            self.cc_offset = 0
+        if size == self.cc_offset:
+            return
+        with open(CC_EVENTS_FILE, "rb") as f:
+            f.seek(self.cc_offset)
+            chunk = f.read()
+        end = chunk.rfind(b"\n") + 1  # leave a half-written line for later
+        self.cc_offset += end
+        for line in chunk[:end].decode("utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            self.cc_track(event)
+            if self.cc_var.get() and self.cc_wanted(event):
+                # one alert per session: a newer event replaces a queued one
+                self.cc_queue = [e for e in self.cc_queue
+                                 if e.get("session") != event.get("session")]
+                self.cc_queue.append(event)
+
+    def cc_wanted(self, event: dict) -> bool:
+        session = event.get("session", "")
+        if event.get("kind") == "Stop":
+            took = event.get("took")
+            if took is not None and took < CC_MIN_TURN_SECONDS:
+                return False
+            self.cc_last_stop[session] = event.get("time", time.time())
+            return True
+        if event.get("type") == "idle_prompt":
+            # "waiting for your input" right after a finish alert is a repeat
+            last = self.cc_last_stop.get(session, 0)
+            return event.get("time", time.time()) - last > 180
+        return True
+
+    def cc_alert(self, event: dict) -> None:
+        project = event.get("project") or "a project"
+        account = event.get("account", "")  # "" is the plain ~/.claude account
+        who = f"Claude ({account})" if account else "Claude"
+        actions = [("Go to it", lambda e=event: self.cc_focus(e))]
+        if event.get("kind") == "Stop":
+            took = event.get("took")
+            when = ""
+            if took:
+                m, sec = divmod(int(took), 60)
+                when = f" · {m}m {sec:02d}s" if m else f" · {sec}s"
+            snippet = event.get("snippet", "")
+            md = f"✅ **{who} finished** in **{project}**{when}"
+            if snippet:
+                md += f"\n> {snippet}"
+            self.cc_show(md, actions, shake=False, auto_hide=20)
+        else:
+            message = event.get("message") or "Claude needs your input"
+            if event.get("type") == "permission_prompt" or "permission" in message.lower():
+                md = f"🔔 **{who} needs permission** in **{project}**\n{message}"
+            else:
+                md = f"💬 **{message}** in **{project}**"
+                if account:
+                    md += f" ({account})"
+            self.cc_show(md, actions, shake=True, auto_hide=60)
+
+    def cc_show(self, md: str, actions: list, shake: bool, auto_hide: int | None,
+                tag: str = "Claude Code", stack: bool = False) -> None:
+        if self.fx.shown(self.tasks_win):
+            self.fx.hide(self.tasks_win)
+        self.last_active = time.time()  # wakes the pet up
+        self.set_bubble(md, markdown=True, reveal=True, actions=actions, stack=stack)
+        self.tool_tag.configure(text=tag)
+        self.show_bubble()
+        if shake:
+            self.start_shake(0.6)
+        else:
+            self.happy_until = time.time() + 2.5
+            self.sparkle_until = self.happy_until
+            self.start_hop(0.42, 6 * ZOOM)
+        if auto_hide:
+            self.reminder_hide_job = self.root.after(
+                auto_hide * 1000, lambda: self.fx.hide(self.bubble))
+
+    def cc_focus(self, event: dict) -> None:
+        """Bring the window this Claude Code session runs in to the front."""
+        pids = [int(p) for p in event.get("pids", [])]
+        hwnd = cc_find_window(pids)
+        if not hwnd:
+            self.status("Couldn't find that Claude Code window.", "info")
+            return
+        if not osplat.focus_native(hwnd):
+            self.status("Couldn't focus that window on this desktop.", "info")
+
+    def task_poll(self) -> None:
+        try:
+            self.count_keys()
+            self.check_water()
+            self.check_tasks()
+        finally:
+            self.root.after(TASK_POLL_MS, self.task_poll)
+
+    def check_tasks(self) -> None:
+        for task in self.tasks.due_now():
+            self.remind(f"⏰ **Due now:** {task['text']}", self.task_actions(),
+                        speak=f"Reminder: {task['text']} is due now.")
+        pending = self.tasks.pending()
+        if self.focusing():
+            self.check_focus_guard()
+            return
+        if not pending:
+            return
+        nxt = pending[0]["text"]
+        left = len(pending)
+        tasks_word = "task" if left == 1 else "tasks"
+        if not self.guard_var.get():
+            self.guard.since = None  # guard off: no half-counted distraction
+        else:
+            action, name, hwnd = self.guard.check(True, self.strict_var.get())
+            app = display_name(name)
+            if action == 1:
+                self.remind(f"👀 You've been on **{app}** for a minute.\n"
+                            f"You still have **{left} {tasks_word}**. "
+                            f"Next up: **{nxt}**", self.task_actions())
+                return
+            if action == 2:
+                self.remind(f"⏰ Still on **{app}**? Time to get back to "
+                            f"**{nxt}**.", self.task_actions(),
+                            speak=f"Hey, you are still on {app}. "
+                                  f"Let's get back to {nxt}.", shake=True)
+                return
+            if action == 3:
+                minimize(hwnd)
+                self.remind(f"🚫 I minimized **{app}**. Focus on **{nxt}**, "
+                            f"you've got this.", self.task_actions(),
+                            speak=f"Back to work. {nxt}.", shake=True)
+                return
+        minutes = self.remind_var.get()
+        if (minutes and not self.busy and self.guard.since is None
+                and time.time() - self.last_reminder > minutes * 60):
+            self.last_reminder = time.time()
+            rest = "\n".join(f"- {t['text']}" for t in pending[1:4])
+            more = f"\n{rest}" if rest else ""
+            self.remind(f"📝 **{left} {tasks_word} left.** Next up: **{nxt}**"
+                        f"{more}", self.task_actions(), auto_hide=25)
+
+
+    # ---------- Claude Code session watcher ----------
+    def on_watch_toggle(self) -> None:
+        self.save_flag("cc_watch", self.watch_var)
+        self.watching = self.watch_var.get()
+        if not self.watching:
+            self.cc_running, self.cc_waiting = [], {}
+
+    def watch_loop(self) -> None:
+        """Worker thread: read new transcript lines, hand results to Tk."""
+        watcher = cc_watch.Watcher()
+        while True:
+            try:
+                if self.watching:
+                    watcher.prompt_dirs = list(self.hack_coach_dirs)
+                    events = [(e.kind, e.session.id, e.session.project,
+                               e.session.account, e.detail, e.took)
+                              for e in watcher.poll()]
+                    running = [{"id": s.id, "project": s.project,
+                                "account": s.account} for s in watcher.running()]
+                    writes = {sid: s.last_write for sid, s in watcher.sessions.items()}
+                    self.post(lambda e=events, r=running, w=writes:
+                              self.watch_update(e, r, w))
+            except Exception:  # a bad transcript line must not stop the watcher
+                pass
+            time.sleep(WATCH_POLL_SECONDS)
+
