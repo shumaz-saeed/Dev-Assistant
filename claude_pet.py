@@ -5119,3 +5119,199 @@ class ClaudePet:
             data["used_tools"] = bool(tools)
         done(data, error)
 
+    def stop_work(self) -> bool:
+        """Interrupt the running request (any thread is fine for the kill).
+        Returns True if something was running."""
+        self.stop_speaking()
+        if not self.busy:
+            return False
+        self.stopped_gen = self.work_gen
+        computer.CANCEL.set()
+        proc = self.claude_proc
+        if proc and proc.poll() is None:
+            osplat.kill_tree(proc.pid)
+        self.busy = False
+        self.stream_view = False
+        self.stream_pending = None
+        self.append("info", "Stopped.\n")
+        self.tool_tag.configure(text="✋ stopped")
+        self.set_bubble("Stopped ✋")
+        self.show_bubble()
+        self.start_shake(0.3)
+        return True
+
+    # ---------- continuous voice ----------
+    def on_cont_toggle(self) -> None:
+        if self.cont_var.get():
+            self.start_continuous()
+        else:
+            self.stop_continuous()
+
+    def toggle_continuous(self) -> None:
+        self.cont_var.set(not self.cont_var.get())
+        self.on_cont_toggle()
+
+    def start_continuous(self) -> None:
+        if self.cont:
+            return
+        if LiveListener is None:
+            self.cont_var.set(False)
+            self.status("Voice needs the pet's .venv (faster-whisper, sounddevice).",
+                        "error")
+            return
+        if self.listening:
+            self.cancel_listening()
+        self.cont_gen += 1
+        gen = self.cont_gen
+        self.cont_final, self.cont_used, self.cont_interrupted = "", 0, False
+        self.cont = LiveListener(
+            on_text=lambda f, p: self.post(lambda: self.cont_heard(gen, f, p)),
+            on_error=lambda m: self.post(lambda: self.cont_error(gen, m)),
+            on_ready=lambda: self.post(lambda: gen == self.cont_gen and self.status(
+                "🎙 Listening all the time. Say a command; it runs after a short "
+                "pause. Say anything (or “stop”) while I work and I stop. "
+                "Ctrl+Alt+L turns this off.")),
+            on_done=lambda: None,
+            on_phrase=lambda: self.post(lambda: self.cont_phrase(gen)))
+        self.cont.start()
+        self.status("🎙 Starting the mic…")
+
+    def stop_continuous(self) -> None:
+        self.cont_var.set(False)
+        if self.cont:
+            self.cont.stop()
+            self.cont = None
+        self.cont_gen += 1
+        if self.cont_job:
+            self.root.after_cancel(self.cont_job)
+            self.cont_job = None
+        self.tool_tag.configure(text="")
+
+    def cont_error(self, gen: int, message: str) -> None:
+        if gen == self.cont_gen:
+            self.stop_continuous()
+            self.status(message, "error")
+
+    def cont_heard(self, gen: int, final: str, partial: str) -> None:
+        if gen != self.cont_gen:
+            return
+        if self.is_speaking() or time.time() < self.echo_until:
+            # the pet's own voice is not a command, but a plain "stop" still works
+            heard = (final[self.cont_used:] + " " + partial).strip()
+            if STOP_WORDS.match(heard):
+                self.cont_interrupted = self.stop_work() or self.cont_interrupted
+            if self.is_speaking():
+                self.echo_until = time.time() + 1.2  # room echo / last words
+            if not partial:
+                self.cont_final, self.cont_used = final, len(final)
+            return
+        self.cont_final = final
+        if partial:
+            if self.cont_job:  # still talking: hold the send
+                self.root.after_cancel(self.cont_job)
+                self.cont_job = None
+            if self.busy and STOP_IN_PARTIAL.search(partial):
+                self.cont_interrupted = self.stop_work() or self.cont_interrupted
+            if not self.busy:
+                self.tool_tag.configure(text="🎙 " + partial[-40:])
+
+    def cont_phrase(self, gen: int) -> None:
+        """A pause in speech: stop running work at once, send after a beat."""
+        if gen != self.cont_gen:
+            return
+        new = self.cont_final[self.cont_used:].strip()
+        if self.clean_phrase(new) in NOISE_PHRASES:
+            return
+        if self.busy:
+            self.cont_interrupted = self.stop_work() or self.cont_interrupted
+        if self.cont_job:
+            self.root.after_cancel(self.cont_job)
+        self.cont_job = self.root.after(CONT_SEND_MS, lambda: self.cont_send(gen))
+
+    @staticmethod
+    def clean_phrase(text: str) -> str:
+        return re.sub(r"[^\w\s']", "", text).strip().lower()
+
+    def cont_send(self, gen: int) -> None:
+        self.cont_job = None
+        if gen != self.cont_gen:
+            return
+        if self.busy:  # the stopped request is still winding down
+            self.cont_job = self.root.after(200, lambda: self.cont_send(gen))
+            return
+        text = self.cont_final[self.cont_used:].strip()
+        self.cont_used = len(self.cont_final)
+        self.tool_tag.configure(text="")
+        if self.clean_phrase(text) in NOISE_PHRASES or STOP_WORDS.match(text):
+            return  # just "stop": already stopped above
+        prompt = text
+        if self.cont_interrupted:
+            prompt = ("(I stopped you mid-task. Drop what you were doing unless "
+                      "I say to continue it.) " + text)
+        self.cont_interrupted = False
+        self.send(prompt, voice=True, shown="🎙 " + text)
+
+    def say_plan(self, plan: str) -> None:
+        """Speak what the AI is about to do, once per request, before it acts."""
+        if self.busy and self.talk_back and not self.spoke_plan:
+            self.spoke_plan = True
+            self.speak(plan)
+
+    def computer_step(self, summary: str) -> None:
+        """A computer tool is starting: caption it, and if the AI said nothing
+        yet, say the action itself ("Open whatsapp")."""
+        self.on_tool(summary)
+        self.say_plan(summary)
+
+    def finish(self, data: dict | None, error: str | None, voice: bool) -> None:
+        self.busy = False
+        self.usage_now.set()
+        self.last_active = time.time()
+        took = time.time() - self.busy_since
+        if error or data is None:
+            self.stream_view = False
+            self.stream_pending = None
+            self.append("error", f"{error}\n")
+            self.tool_tag.configure(text="")
+            self.set_bubble(str(error), "error")
+            self.start_shake()
+            if self.provider == "claude" and account.is_auth_error(str(error)):
+                self.account = {**(self.account or {}), "installed": True,
+                                "linked": False}  # login missing or expired
+                self.root.after(1500, self.show_link_panel)
+                self.check_link(quiet=True)
+            elif self.provider != "claude" and re.search(
+                    r"\b40[13]\b|log ?in|api key|not installed", str(error), re.I):
+                self.check_link()
+        else:
+            self.session_id = data.get("session_id", self.session_id)
+            self.state["session_id"] = self.session_id
+            save_state(self.state)
+            self.last_reply = data["result"].strip()
+            used = data.get("pet_usage") or {}
+            self.chat.add_usage(used)
+            self.chat.remember(self.pending_prompt, self.last_reply)
+            self.append("claude", self.last_reply + "\n",
+                        who=self.provider_name() + (" 🔧" if data.get("used_tools") else ""))
+            self.set_bubble(self.last_reply, markdown=True,
+                            reveal=not self.stream_view)
+            self.stream_view = False
+            self.stream_pending = None
+            meta = f"{took:.1f}s"
+            if used.get("in") or used.get("out"):
+                meta += (f" · ↑{chatlog.short(used.get('in') or 0)}"
+                         f" ↓{chatlog.short(used.get('out') or 0)}")
+            if data.get("used_tools"):
+                meta = "🔧 tools · " + meta
+            self.tool_tag.configure(text=meta)
+            self.update_ctx_label()
+            self.happy_until = time.time() + 2.5
+            self.start_hop(0.42, 6 * ZOOM)
+            if voice or self.speak_var.get():
+                self.speak_after(self.last_reply, self.work_gen)
+        if self.fx.shown(self.bar):
+            self.show_bubble()
+        else:
+            self.fx.hide(self.bubble)
+            self.unread = True
+
