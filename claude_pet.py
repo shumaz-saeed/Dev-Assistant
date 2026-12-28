@@ -2201,3 +2201,221 @@ class ClaudePet:
         self.set_bubble(text, tag)
         self.show_bubble()
 
+    def show_thinking(self, prompt: str) -> None:
+        self.thinking_prompt = prompt
+        self.stream_view = False
+        self.stream_pending = None
+        self.stream_shown = ""
+        self.stream_width = 0
+        short = prompt if len(prompt) <= 90 else prompt[:87] + "…"
+        t = self.bubble_text
+        t.configure(state="normal", width=BUBBLE_CHARS)
+        t.delete("1.0", "end")
+        t.insert("end", f"“{short}”\n", "prompt")
+        t.mark_set("think", "end-1c")
+        t.mark_gravity("think", "left")
+        t.insert("end", "Thinking", "think")
+        t.configure(state="disabled")
+        self.reveal_total = self.reveal_shown = 0
+        self.tool_tag.configure(text="")
+        self.thinking_text = ""
+        self.fit_bubble()
+        self.show_bubble()
+
+    def update_thinking(self, now: float) -> None:
+        if self.stream_view:
+            return
+        elapsed = int(time.time() - self.busy_since)
+        dots = "●" * (1 + int((now - self.t0) * 3) % 3)
+        text = f"{self.busy_label}  {dots:<3}  {elapsed}s"
+        if text == getattr(self, "thinking_text", ""):
+            return
+        self.thinking_text = text
+        t = self.bubble_text
+        try:
+            t.configure(state="normal")
+            t.delete("think", "end-1c")
+            t.insert("think", text, "think")
+            t.configure(state="disabled")
+        except tk.TclError:  # bubble was replaced meanwhile
+            pass
+
+    def on_stream(self, text: str) -> None:
+        """Worker thread sent the reply text so far; drawn on the next frame."""
+        if self.busy:
+            self.stream_pending = text
+
+    def on_tool(self, caption: str) -> None:
+        """A tool started: back to the magnifying glass with a caption."""
+        if not self.busy:
+            return
+        self.busy_label = caption
+        if self.stream_view:
+            self.show_thinking(self.thinking_prompt)
+        self.thinking_text = ""
+
+    def draw_stream(self, now: float) -> None:
+        """Render the streamed markdown so far, with a blinking block caret."""
+        text = self.stream_pending
+        if text is None or now - self.stream_drawn_at < STREAM_FRAME_S:
+            return
+        self.stream_pending = None
+        self.stream_drawn_at = now
+        if not text.strip() or text == self.stream_shown:
+            return
+        self.stream_view = True
+        self.stream_shown = text
+        t = self.bubble_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        plain = render_markdown(t, text)
+        t.insert("end", " ▍", "stream_caret")
+        # width only grows while streaming, so lines don't jump around
+        longest = max((len(line) for line in plain.split("\n")), default=0)
+        self.stream_width = max(self.stream_width,
+                                min(max(longest + 3, BUBBLE_MIN_CHARS), BUBBLE_CHARS))
+        t.configure(width=self.stream_width, state="disabled")
+        self.fit_bubble()
+        t.see("end")
+
+    # ---------- full history ----------
+    def build_history(self) -> None:
+        self.history, inner = self.popup()
+        header = tk.Frame(inner, bg=PANEL_BG)
+        header.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(header, text="Chat history", bg=PANEL_BG, fg=ACCENT,
+                 font=self.font_bold).pack(side="left")
+        self.icon_button(header, "✕", lambda: self.fx.hide(self.history),
+                         side="right")
+        self.icon_button(header, "New chat", self.new_chat, side="right")
+        self.icon_button(header, "Compact", self.compact_chat, side="right")
+        self.ctx_label = tk.Label(inner, text="", bg=PANEL_BG, fg=MUTED,
+                                  font=self.font_small, anchor="w")
+        self.ctx_label.pack(fill="x", padx=14)
+        self.log = tk.Text(inner, wrap="word", bg=PANEL_BG, fg=PANEL_FG,
+                           relief="flat", font=self.font, padx=14, pady=6,
+                           height=18, width=BUBBLE_CHARS + 4, cursor="arrow",
+                           highlightthickness=0, selectbackground=ACCENT_DARK)
+        self.log.pack(fill="both", expand=True, pady=(0, 8))
+        setup_markdown(self.log, PANEL_FG, MUTED, ACCENT, INPUT_BG, self.font)
+        self.log.tag_configure("who_you", foreground="#9CC2FF",
+                               font=self.font_bold, spacing1=10)
+        self.log.tag_configure("who_claude", foreground=ACCENT,
+                               font=self.font_bold, spacing1=10)
+        self.log.tag_configure("info", foreground=MUTED, spacing1=6)
+        self.log.tag_configure("error", foreground="#FF8A80")
+        self.log.configure(state="disabled")
+        self.log.bind("<Escape>", lambda _e: self.hide_all())
+        for line in self.chat.display:  # the chat from before a restart
+            self.append(line["tag"], line["text"], line.get("who"), keep=False)
+        self.update_ctx_label()
+
+    def toggle_history(self) -> None:
+        if self.fx.shown(self.history):
+            self.fx.hide(self.history)
+            return
+        self.fx.hide(self.bubble)
+        self.fx.hide(self.tasks_win)
+        self.place_popups()
+        self.fx.show(self.history, slide=1)
+        self.log.see("end")
+
+    def append(self, tag: str, text: str, who: str | None = None,
+               keep: bool = True) -> None:
+        if keep:
+            self.chat.show(tag, text, who)
+        self.log.configure(state="normal")
+        if who:
+            self.log.insert("end", who + "\n", f"who_{tag}")
+        if tag == "claude":
+            render_markdown(self.log, text.rstrip("\n"))
+            self.log.insert("end", "\n")
+        else:
+            self.log.insert("end", text, tag)
+        self.log.configure(state="disabled")
+        self.log.see("end")
+
+    def new_chat(self) -> None:
+        self.session_id = None
+        self.state.pop("session_id", None)
+        save_state(self.state)
+        self.state.pop("pc_session", None)
+        self.chat.clear()
+        self.update_ctx_label()
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
+        self.status("Fresh chat started.")
+
+    # ---------- tokens and compaction ----------
+    def update_ctx_label(self) -> None:
+        """Token line under the history header: ↑ sent, ↓ received, context."""
+        u = self.chat.usage
+        if not (u["in"] or u["out"] or u["context"]):
+            self.ctx_label.configure(text="No tokens used in this chat yet.", fg=MUTED)
+            return
+        text = f"↑ {chatlog.short(u['in'])} in   ↓ {chatlog.short(u['out'])} out"
+        hot = u["context"] >= chatlog.AUTO_COMPACT_TOKENS
+        if u["context"]:
+            text += f"   ·   context {chatlog.short(u['context'])}"
+            if u["window"]:
+                pct = 100 * u["context"] / u["window"]
+                text += f" / {chatlog.short(u['window'])} ({pct:.0f}%)"
+                hot = hot or pct >= 70
+        if self.chat.compactions:
+            text += f"   ·   compacted {self.chat.compactions}×"
+        self.ctx_label.configure(text=text, fg="#FFB74D" if hot else MUTED)
+
+    def carry(self, text: str) -> str:
+        """Prefix a fresh session's first message with the chat so far."""
+        return self.chat.carry_over() + text
+
+    def compact_chat(self) -> None:
+        """Menu / history button: summarize the chat into a short note."""
+        if self.busy or self.compacting:
+            self.status("Busy right now. Compact once the answer is in.")
+            return
+        if not self.chat.can_compact():
+            self.status("Nothing to compact yet. Chat a bit first.")
+            return
+        self.compacting = True
+        self.status("🗜 Compacting the chat…")
+        threading.Thread(target=self.compact_now, daemon=True).start()
+
+    def compact_now(self, auto: bool = False) -> bool:
+        """Summarize the chat (any thread). The next request starts a fresh
+        session that gets the note instead of the whole history."""
+        self.compacting = True
+        try:
+            text, covered = self.chat.compact_input()
+            before = self.chat.usage["context"]
+            summary, used, error = self.summarize(text)
+            if not summary:
+                self.post(lambda: self.status(f"Compaction failed: {error}", "error"))
+                return False
+            self.chat.apply_summary(summary, covered)
+            self.chat.add_usage({"in": used.get("in"), "out": used.get("out")})
+            self.session_id = None
+            self.state.pop("session_id", None)
+            self.state.pop("pc_session", None)
+            after = self.chat.usage["context"]
+            note = (f"🗜 {'Auto-compacted' if auto else 'Compacted'}: context "
+                    f"{chatlog.short(before)} → {chatlog.short(after)} tokens "
+                    f"(cost ↑ {chatlog.short(used.get('in') or 0)} "
+                    f"↓ {chatlog.short(used.get('out') or 0)}).\n")
+
+            def show() -> None:
+                save_state(self.state)
+                self.append("info", note)
+                self.update_ctx_label()
+                if not auto:
+                    self.status(note.strip())
+            self.post(show)
+            return True
+        finally:
+            self.compacting = False
+
+    def summarize(self, text: str) -> tuple[str | None, dict, str]:
+        """(note, tokens used, error) from the cheapest model, no tools."""
+        return self.cheap_call(chatlog.SUMMARY_PROMPT, text)
+
