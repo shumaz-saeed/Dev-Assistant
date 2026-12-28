@@ -4651,3 +4651,222 @@ class ClaudePet:
             if self.focus_label.cget("text") != label:
                 self.focus_label.configure(text=label)
 
+    def focus_text(self, clock: str) -> str:
+        assert self.focus is not None
+        if self.focus["mode"] == "break":
+            return f"☕  Break · {clock} left"
+        return f"🎯  {self.focus['text']} · {clock} left"
+
+    def render_focus_strip(self) -> None:
+        self.focus_strip.pack_forget()
+        self.focus_hint.pack_forget()
+        if self.focus:
+            left = max(0, math.ceil(self.focus["end"] - time.time()))
+            self.focus_label.configure(
+                text=self.focus_text(f"{left // 60}:{left % 60:02d}"))
+            self.focus_strip.pack(fill="x", padx=12, pady=(0, 8),
+                                  before=self.task_add_frame)
+        elif self.tasks.pending():
+            self.focus_hint.pack(fill="x", padx=14, pady=(0, 6),
+                                 before=self.task_add_frame)
+
+    def check_focus_guard(self) -> None:
+        """Focus session: guard always on, strict, reacts within seconds."""
+        assert self.focus is not None
+        nxt = self.focus["text"]
+        mins = max(1, math.ceil((self.focus["end"] - time.time()) / 60))
+        action, name, hwnd = self.guard.check(True, True, focus=True)
+        app = display_name(name)
+        if action == 1:
+            self.remind(f"🎯 Focus session! **{app}** can wait.\n"
+                        f"Back to **{nxt}**, {mins} min to go.",
+                        self.task_actions(), shake=True)
+        elif action == 2:
+            self.remind(f"⏰ Still on **{app}** during focus time. "
+                        f"I'll minimize it soon. Back to **{nxt}**.",
+                        self.task_actions(),
+                        speak=f"You're in a focus session. Close {app} "
+                              f"and get back to {nxt}.", shake=True)
+        elif action == 3:
+            minimize(hwnd)
+            self.remind(f"🚫 Minimized **{app}**. Focus time: **{nxt}**, "
+                        f"{mins} min left.", self.task_actions(),
+                        speak=f"Back to {nxt}.", shake=True)
+
+    # ---------- project launcher ----------
+    def project_index(self, force: bool = False) -> list[dict]:
+        with self.project_lock:
+            if force or self.project_list is None:
+                self.project_list = projects.load_index(force)
+            return self.project_list
+
+    def warm_projects(self) -> None:
+        """Startup: load (or build) the project index. The embedding model
+        loads on the first project search instead, to keep startup RAM low."""
+        try:
+            self.project_index()
+        except Exception:  # warming is best effort; the request retries
+            pass
+        try:  # companion extension that runs Claude in VS Code's terminal
+            projects.ensure_extension(projects.pick_editor(self.editor_var.get()))
+        except Exception:
+            pass
+
+    def rescan_projects(self) -> None:
+        def work() -> None:
+            found = self.project_index(force=True)
+            self.post(lambda: self.status(f"Found {len(found)} projects.", "info"))
+        self.status("Rescanning projects…", "info")
+        threading.Thread(target=work, daemon=True).start()
+
+    def project_request(self, prompt: str, query: str, voice: bool,
+                        choose: bool = False) -> None:
+        """Find the project a request means.
+
+        A plain project name opens at once (no model call). Anything else
+        is shortlisted by similarity search, Haiku picks the best 3 of the
+        shortlist, and you choose. `choose` skips the name shortcut.
+        """
+        if self.busy or not self.linked():
+            return
+        self.append("you", prompt + "\n", who="You 🎤" if voice else "You")
+        self.busy = True
+        self.busy_since = time.time()
+        self.busy_label = "Finding the project"
+        self.show_thinking(prompt)
+
+        def work() -> None:
+            recent = self.state.get("project_recent", {})
+            try:
+                found = self.project_index()
+                if not choose:
+                    winner = projects.clear_winner(
+                        query, projects.rank(query, found, recent))
+                    if winner:
+                        self.post(lambda: self.project_ready(prompt, query, winner))
+                        return
+                shortlist = self.searcher.shortlist(query, found, recent)
+                top = projects.pick_top3(self.claude, query, shortlist,
+                                         ask_fn=self.one_shot_fn())
+            except Exception as e:  # never leave the pet stuck "busy"
+                self.post(lambda e=e: self.project_failed(str(e)))
+                return
+            self.post(lambda: self.project_choices(prompt, query, shortlist, top))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def project_done(self) -> None:
+        self.busy = False
+        self.last_active = time.time()
+        self.stream_view = False
+        self.stream_pending = None
+
+    def project_failed(self, error: str) -> None:
+        self.project_done()
+        self.set_bubble(f"Couldn't search projects: {error}", "error")
+        self.show_bubble()
+        self.start_shake()
+
+    def project_choices(self, prompt: str, query: str, shortlist: list[dict],
+                        top: list[dict] | None) -> None:
+        """Show Haiku's 3 picks (or the closest 3 if Haiku was unavailable)."""
+        took = time.time() - self.busy_since
+        self.project_done()
+        if top:
+            head, tag = f"📂 **Which project?** Best matches for “{query}”:", \
+                "🔎 similarity + Haiku"
+        elif top is None:
+            top = shortlist[:3]
+            head, tag = f"📂 **Which project?** Closest to “{query}”:", "🔎 similarity only"
+        else:
+            top = shortlist[:3]
+            head, tag = (f"📂 Nothing clearly fits “{query}”. Closest ones:",
+                         "🔎 similarity + Haiku")
+        # always offer 3: fill Haiku's picks up from the similarity order
+        top = (top + [p for p in shortlist if p not in top])[:3]
+        lines = [head]
+        for i, p in enumerate(top, 1):
+            where = f" · _{p['folder']}_" if p["folder"] else ""
+            lines.append(f"{i}. **{p['name']}**{where}\n   {p['summary'][:80]}")
+        actions = [(f"{i}  {p['name'][:34]}", lambda p=p: self.open_project(p, prompt, query))
+                   for i, p in enumerate(top, 1)]
+        actions.append(("Not a project, just ask Claude",
+                        lambda: self.send(prompt, voice=False, route=False)))
+        self.append("claude", "\n".join(lines) + "\n", who="Projects")
+        self.set_bubble("\n".join(lines), markdown=True, actions=actions, stack=True)
+        self.tool_tag.configure(text=f"{tag} · {took:.1f}s")
+        self.show_bubble()
+        self.start_hop(0.3, 3 * ZOOM)
+
+    def project_ready(self, prompt: str, query: str, project: dict) -> None:
+        """Exact-name match: open it now, with a way out if it's the wrong one."""
+        self.project_done()
+        self.open_project(project, prompt, query, direct=True)
+
+    def open_project(self, project: dict, prompt: str, query: str,
+                     direct: bool = False) -> None:
+        editor = projects.pick_editor(self.editor_var.get())
+        try:
+            opened = projects.launch(project, editor)
+        except OSError as e:
+            self.set_bubble(f"Couldn't open {project['name']}: {e}", "error")
+            self.show_bubble()
+            self.start_shake()
+            return
+        recent = self.state.setdefault("project_recent", {})
+        recent[project["path"]] = time.time()
+        for old in sorted(recent, key=recent.get)[:-30]:  # keep the last 30
+            del recent[old]
+        save_state(self.state)
+        md = f"📂 Opening **{project['name']}**\n{' · '.join(opened)}"
+        self.append("claude", md + "\n", who="Projects")
+        actions = [("Open folder", lambda: osplat.open_path(project["path"]))]
+        if direct:
+            actions.append(("Not this one?", lambda: self.project_request(
+                prompt, query, voice=False, choose=True)))
+        self.set_bubble(md, markdown=True, actions=actions)
+        self.tool_tag.configure(text="🔎 name match · no tokens" if direct else "")
+        self.show_bubble()
+        self.happy_until = time.time() + 2.5
+        self.start_hop(0.42, 6 * ZOOM)
+        self.reminder_hide_job = self.root.after(15_000, lambda: self.fx.hide(self.bubble))
+
+    # ---------- Claude Code call ----------
+    def send(self, prompt: str, voice: bool, scoped: bool | str | None = None,
+             shown: str | None = None, route: bool = True,
+             media: dict | None = None) -> None:
+        """Ask Claude. `scoped` pins the tool set (str list, or False for
+        none) instead of the lite/tools routing; `shown` is the text shown
+        in the bubble and history when the real prompt is long. Requests to
+        open a project go to the project launcher unless `route` is False."""
+        if not self.linked():
+            return
+        if route and scoped is None and (self.computer_mode == "off"
+                                         or projects.EXPLICIT_PROJECT.search(prompt)):
+            query = projects.launch_query(prompt)
+            if query:
+                self.project_request(prompt, query, voice)
+                return
+        if self.compacting:
+            self.status("Compacting the chat, one moment…")
+            return
+        now = time.time()
+        if providers.session_provider(self.session_id) != self.provider:
+            self.session_id = None  # a chat from another provider can't resume here
+        if self.session_id and now - self.state.get("last_used", now) > IDLE_RESET_SECONDS:
+            self.session_id = None
+            self.append("info", "Idle 30+ min: fresh session; it gets a short note of this chat.\n")
+        self.state["last_used"] = now
+        self.pending_prompt = prompt
+        self.append("you", (shown or prompt) + "\n", who="You 🎤" if voice else "You")
+        self.busy = True
+        self.busy_since = now
+        self.busy_label = "Looking at it" if scoped is not None else "Thinking"
+        self.show_thinking(shown or prompt)
+        self.work_gen += 1
+        computer.CANCEL.clear()
+        self.talk_back = voice or self.cont is not None or self.speak_var.get()
+        self.spoke_plan = False
+        threading.Thread(target=self.ask, args=(prompt, voice, scoped, media, self.work_gen),
+                         daemon=True).start()
+
