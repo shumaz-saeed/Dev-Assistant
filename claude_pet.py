@@ -3334,3 +3334,212 @@ class ClaudePet:
                         f"*Checklist: {done_n}/{total} ready.*", actions,
                         speak=due[1], shake=due[0] <= 2)
 
+    def coach_prompt_event(self, prompt: str, project: str) -> None:
+        """A prompt was typed into Claude Code in the linked project folder."""
+        eid = hackmode.active_id(self.hack_data)
+        event = self.hack_event(eid)
+        if not event or not hackmode.worth_coaching(prompt):
+            return
+        ws = self.hack_ws(event)
+        now = time.time()
+        if not ws.get("coach") or now - self.hack_coach_last < hackmode.COACH_GAP_SECONDS:
+            return
+        self.hack_coach_last = now
+        self.sparkle_until = now + 1.5
+        text = hackmode.coach_prompt(event, ws, prompt, hackathons.utc_now())
+
+        def work() -> None:
+            reply, used, error = self.cheap_call(
+                "You are a sharp, brief prompt coach for AI coding agents.", text)
+            tip = hackmode.parse_coach(reply or "")
+            self.post(lambda: self.show_coach(eid, tip, used, project))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_coach(self, eid: str, tip: dict | None, used: dict, project: str) -> None:
+        if not tip:
+            return
+        event = self.hack_event(eid)
+        if event:
+            self.hack_ws(event)["coached"] = self.hack_ws(event).get("coached", 0) + 1
+            self.save_hack_data()
+        if self.busy:
+            return  # don't cover an answer you're waiting for
+        score = f" · {tip['score']}/10" if tip["score"] else ""
+        md = (f"💡 **Prompt coach**{score} · _{project}_\n"
+              f"**Sharper prompt:**\n```\n{tip['better']}\n```")
+        if tip["tips"]:
+            md += "\n" + "\n".join(f"- {t}" for t in tip["tips"])
+        cost = used.get("in", 0) + used.get("out", 0)
+        if cost:
+            md += f"\n_coach cost {chatlog.short(cost)} tokens_"
+
+        def copy() -> None:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(tip["better"])
+            self.tool_tag.configure(text="Copied ✓ paste it in Claude Code")
+        actions = [("Copy prompt", copy), ("Coach off", lambda: self.toggle_hack_coach(eid))]
+        self.cc_show(md, actions, shake=False, auto_hide=45, tag="Hackathon coach")
+
+    def add_hack_from_entry(self) -> None:
+        typed = self.hack_entry.get().strip()
+        if not typed or not self.linked():
+            return
+        parts = hackathons.split_entry(typed)
+        if parts is None:
+            self.set_hack_status("Paste the full link, starting with https://", RED_SOFT)
+            return
+        url, focus = parts
+        if self.hack_adding:
+            self.set_hack_status("Still reading the last link…")
+            return
+        self.hack_entry.delete(0, "end")
+        self.update_hack_hint()
+        self.hack_adding = True
+        self.hack_paste_focus = focus
+        self.set_hack_status(f"Finding “{focus}” on the page with Claude Haiku 5.5…" if focus
+                             else "Reading the page with Claude Haiku 5.5…", ACCENT)
+        self.start_hop(0.3, 3 * ZOOM)
+
+        self.read_hack(url, pasted=False)
+
+    def read_hack(self, url: str, pasted: bool) -> None:
+        focus = getattr(self, "hack_paste_focus", "")
+
+        def work() -> None:
+            ok, message = hackathons.add_url(self.claude, url, pasted, focus)
+            if not ok and self.provider != "claude":
+                message += ("\nHackathon links are read by Claude Code's hack-clock "
+                            "mod, so Claude Code must be signed in too.")
+            self.post(lambda: self.hack_added(url, ok, message))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def paste_hack(self) -> None:
+        if self.hack_adding or not self.hack_paste_url:
+            return
+        self.hack_adding = True
+        self.set_hack_status("Reading the copied page with Claude Haiku 5.5…", ACCENT)
+        self.read_hack(self.hack_paste_url, pasted=True)
+
+    def cancel_paste_hack(self) -> None:
+        self.hack_paste_url = None
+        self.hack_paste_bar.pack_forget()
+        self.set_hack_status("")
+
+    def hack_added(self, url: str, ok: bool, message: str) -> None:
+        self.hack_adding = False
+        if not ok and hackathons.is_blocked(message):
+            # Every automatic route hit a bot check: the person's own browser can open it.
+            self.hack_paste_url = url
+            osplat.open_path(url)
+            self.set_hack_status("This site blocks automatic reading, so I opened it in "
+                                 "your browser. There, press Ctrl+A then Ctrl+C, then "
+                                 "click Use copied page.", ACCENT_HOVER)
+            self.hack_paste_bar.pack(fill="x", padx=12, pady=(0, 6),
+                                     after=self.hack_status)
+            self.place_popups()
+            self.start_hop(0.3, 3 * ZOOM)
+            return
+        if ok:
+            self.hack_paste_url = None
+            self.hack_paste_bar.pack_forget()
+        self.set_hack_status(message, PANEL_FG if ok else RED_SOFT)
+        self.render_hacks()
+        if ok:
+            self.happy_until = time.time() + 2
+            self.start_hop(0.45, 7 * ZOOM)
+        else:
+            self.start_shake()
+
+    def mark_hack(self, event_id: str, **change: object) -> None:
+        try:
+            hackathons.update(event_id, **change)
+        except (OSError, ValueError) as exc:
+            self.set_hack_status(f"Could not save: {exc}", RED_SOFT)
+            return
+        if change.get("isSubmitted") is True:
+            self.happy_until = time.time() + 2
+            self.start_hop(0.5, 8 * ZOOM)
+        self.render_hacks()
+
+    def ask_remove_hack(self, event_id: str) -> None:
+        self.hack_removing = event_id
+        self.render_hacks()
+
+    def remove_hack(self, event_id: str) -> None:
+        self.hack_removing = None
+        try:
+            hackathons.remove(event_id)
+        except (OSError, ValueError) as exc:
+            self.set_hack_status(f"Could not save: {exc}", RED_SOFT)
+            return
+        self.set_hack_status("Removed.")
+        self.render_hacks()
+
+    # ---------- reminders + focus guard ----------
+    def remind(self, md: str, actions: list | None = None, speak: str = "",
+               shake: bool = False, auto_hide: int | None = None) -> None:
+        """Pet pops up with a task reminder, whether or not the box is open."""
+        if self.fx.shown(self.tasks_win):
+            self.fx.hide(self.tasks_win)
+        self.last_active = time.time()  # wakes the pet up
+        self.set_bubble(md, markdown=True, reveal=True, actions=actions)
+        self.tool_tag.configure(text="Tasks")
+        self.show_bubble()
+        if shake:
+            self.start_shake(0.6)
+        else:
+            self.start_hop(0.42, 6 * ZOOM)
+        if speak:
+            self.speak(speak)
+        if auto_hide:
+            self.reminder_hide_job = self.root.after(
+                auto_hide * 1000, lambda: self.fx.hide(self.bubble))
+
+    def task_actions(self) -> list:
+        if self.focusing():  # no snoozing your way out of a focus session
+            return [("Open tasks", self.toggle_tasks)]
+        return [("Open tasks", self.toggle_tasks),
+                ("Snooze 10 min", self.guard.snooze)]
+
+    # ---------- memory ----------
+    def free_idle_memory(self) -> None:
+        """Every minute: unload models nobody used for a while, and give RAM
+        back to Windows once when the pet falls asleep."""
+        try:
+            freed = False
+            try:
+                import listener
+
+                freed = listener.unload_if_idle()
+            except ImportError:
+                pass
+            if self.sleeping() and not self.busy:
+                if self.searcher.model is not None:
+                    self.searcher.model = self.searcher.matrix = None
+                    self.searcher.key = ()
+                    freed = True
+                if freed or not self.memory_trimmed:
+                    release_memory()
+                    self.memory_trimmed = True
+            else:
+                self.memory_trimmed = False
+                if freed or not self.startup_trimmed:  # startup leaves garbage too
+                    release_memory()
+                    self.startup_trimmed = True
+        finally:
+            self.root.after(MEMORY_POLL_MS, self.free_idle_memory)
+
+    # ---------- keystroke counter ----------
+    def on_keys_toggle(self) -> None:
+        self.save_flag("key_counter", self.keys_var)
+        if self.keys_var.get():
+            if not self.key_counter.start():
+                why = getattr(self.key_counter, "reason", "") or (
+                    "Couldn't start the keystroke counter.")
+                self.status(why, "error")
+        else:
+            self.count_keys(save=True)
+            self.key_counter.stop()
+
