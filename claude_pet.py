@@ -4870,3 +4870,252 @@ class ClaudePet:
         threading.Thread(target=self.ask, args=(prompt, voice, scoped, media, self.work_gen),
                          daemon=True).start()
 
+    def claude_cmd(self, tools: bool | str, session: str | None) -> list[str]:
+        cmd = [self.claude, "-p", "--model", self.claude_model, "--effort", self.effort,
+               "--output-format", "stream-json", "--verbose",
+               "--include-partial-messages", "--settings", PET_SETTINGS,
+               "--disable-slash-commands", "--autocompact", AUTOCOMPACT_TOKENS]
+        todo = self.tasks.summary()
+        extra = f" The user's open to-do tasks: {todo}." if todo else ""
+        extra += self.hack_context()
+        if isinstance(tools, str):  # scoped: just these tools, pre-approved
+            today = time.strftime("%Y-%m-%d")
+            cmd += ["--tools", tools, "--allowedTools", tools,
+                    "--strict-mcp-config", "--setting-sources", "",
+                    "--system-prompt", SCOPED_PROMPT.format(today=today) + extra]
+        elif tools and self.computer_mode != "off":
+            # only the pet's PC tools (no Gmail/Docs connectors), loaded up
+            # front (ENABLE_TOOL_SEARCH off in run_claude): one round trip less
+            cmd += ["--tools", PC_TOOLS, "--mcp-config", self.mcp_config(),
+                    "--strict-mcp-config", "--allowedTools", "mcp__pc",
+                    "--append-system-prompt", f"{PET_PROMPT} {computer.PROMPT}{extra}"]
+        elif tools:
+            cmd += ["--tools", PET_TOOLS, "--append-system-prompt", PET_PROMPT + extra]
+        else:
+            today = time.strftime("%Y-%m-%d")
+            cmd += ["--tools", "", "--strict-mcp-config", "--setting-sources", "",
+                    "--system-prompt", LITE_PROMPT.format(today=today) + extra]
+        if session:
+            cmd += ["--resume", session]
+        return cmd
+
+    def run_claude(self, prompt: str, tools: bool | str, session: str | None,
+                   live: bool = True) -> tuple[dict | None, str | None]:
+        """One streaming `claude -p` call. Returns (data, None) or (None, error).
+
+        Reply text is pushed to the bubble as it arrives (on_stream) and each
+        tool use shows a caption (on_tool). In the lite route the text is
+        held back while it could still be the NEED_TOOLS escalation marker.
+        """
+        try:
+            proc = self.claude_proc = subprocess.Popen(self.claude_cmd(tools, session),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True,
+                                    encoding="utf-8", errors="replace",
+                                    cwd=WORK_DIR, **osplat.popen_kwargs(),
+                                    env={**os.environ, "CLAUDE_PET_CHILD": "1",
+                                         **({"ENABLE_TOOL_SEARCH": "false"}
+                                            if self.computer_mode != "off" else {})})
+        except FileNotFoundError:
+            return None, "Claude Code CLI not found. Is `claude` on PATH?"
+        timed_out = threading.Event()
+        timer = threading.Timer(300, lambda: (timed_out.set(), proc.kill()))
+        timer.start()
+        err: list[str] = []
+        drain = threading.Thread(target=lambda: err.append(proc.stderr.read()),
+                                 daemon=True)
+        drain.start()
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except OSError:
+            pass
+        data: dict = {}
+        text = ""
+        context = 0
+        try:
+            for line in proc.stdout:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                kind = msg.get("type")
+                if kind == "result":
+                    data = msg
+                elif kind == "stream_event":
+                    ev = msg.get("event", {})
+                    etype = ev.get("type")
+                    if etype == "message_start":
+                        text = ""
+                    elif etype == "content_block_start":
+                        block = ev.get("content_block", {})
+                        if block.get("type") == "tool_use":
+                            plan = text.strip()
+                            if live and plan:  # "Okay, opening WhatsApp…": say it first
+                                self.post(lambda p=plan: self.say_plan(p))
+                            text = ""  # pre-tool chatter is not the answer
+                            cap = tool_caption(block.get("name", ""), {})
+                            if live:
+                                self.post(lambda c=cap: self.on_tool(c))
+                    elif etype == "content_block_delta":
+                        delta = ev.get("delta", {})
+                        if delta.get("type") == "text_delta":
+                            text += delta.get("text", "")
+                            held = text.strip().rstrip(".")
+                            if live and not ESCALATE.startswith(held):
+                                self.post(lambda t=text: self.on_stream(t))
+                elif kind == "assistant":
+                    u = msg.get("message", {}).get("usage") or {}
+                    if u:
+                        context = (u.get("input_tokens", 0) + u.get("output_tokens", 0)
+                                   + u.get("cache_creation_input_tokens", 0)
+                                   + u.get("cache_read_input_tokens", 0))
+                    for block in msg.get("message", {}).get("content", []):
+                        if block.get("type") == "tool_use":  # now with inputs
+                            cap = tool_caption(block.get("name", ""),
+                                               block.get("input") or {})
+                            if live:
+                                self.post(lambda c=cap: self.on_tool(c))
+            proc.wait()
+        finally:
+            timer.cancel()
+        drain.join(timeout=2)
+        if timed_out.is_set():
+            return None, "Timed out after 5 minutes."
+        if data.get("is_error") or not data.get("result"):
+            stderr = (err[0] if err else "").strip()
+            return None, data.get("result") or stderr or "No reply."
+        data["pet_usage"] = claude_usage(data, context)
+        return data, None
+
+    def run_model(self, prompt: str, tools: bool | str, session: str | None,
+                  live: bool = True) -> tuple[dict | None, str | None]:
+        """run_claude, or the same request on the chosen provider."""
+        if self.provider == "claude":
+            return self.run_claude(prompt, tools, session, live)
+        web = isinstance(tools, str) and "WebSearch" in tools
+        return self.run_other(prompt, False if isinstance(tools, str) else tools,
+                              web, session, None, live)
+
+    def run_other(self, prompt: str, tools: bool, web: bool, session: str | None,
+                  media: dict | None, live: bool = True) -> tuple[dict | None, str | None]:
+        """One request on Codex, Antigravity, Groq or the Gemini API."""
+        todo = self.tasks.summary()
+        system = SCOPED_PROMPT.format(today=time.strftime("%Y-%m-%d"))
+        if todo:
+            system += f" The user's open to-do tasks: {todo}."
+        system += self.hack_context()
+        if tools and self.provider in ("codex", "antigravity"):
+            system += " Use your tools (shell, files, web) only when needed."
+        if tools and self.computer_mode != "off" and self.provider in ("groq", "gemini"):
+            system += " " + computer.PROMPT
+        media = media or {}
+        pc = (self.computer.call if tools and self.computer_mode != "off"
+              and self.provider in ("groq", "gemini") else None)
+        run = providers.Run(
+            self.provider, prompt, system, session, self.effort, web, bool(tools),
+            WORK_DIR, images=media.get("images"), files=media.get("files"),
+            on_text=(lambda t: self.post(lambda: self.on_stream(t))) if live else None,
+            on_tool=(lambda c: self.post(lambda: self.on_tool(c))) if live else None,
+            groq_model=self.groq_model_var.get(),
+            gemini_model=self.state.get("gemini_model", ""),
+            agy_models=(self.account or {}).get("models"),
+            pc_call=pc)
+        reply, new_session, error = run.run()
+        if error or reply is None:
+            return None, error or "No reply."
+        return {"result": reply, "session_id": new_session, "pet_usage": run.usage}, None
+
+    def hack_context(self) -> str:
+        event = self.hack_event(hackmode.active_id(self.hack_data))
+        if not event:
+            return ""
+        return hackmode.chat_context(event, self.hack_ws(event), hackathons.utc_now())
+
+    def one_shot_fn(self) -> Callable[[str, str], str | None] | None:
+        """ask_fn for projects.pick_top3 when not on Claude Code."""
+        if self.provider == "claude":
+            return None
+        provider, groq = self.provider, self.groq_model_var.get()
+        gemini = self.state.get("gemini_model", "")
+        return lambda system, prompt: providers.one_shot(provider, system, prompt,
+                                                         "low", groq, gemini)
+
+    def ask(self, prompt: str, voice: bool, scoped: bool | str | None = None,
+            media: dict | None = None, gen: int = 0) -> None:
+        def done(data: dict | None, error: str | None) -> None:
+            if gen and gen == self.stopped_gen:
+                return  # the user stopped it; work_stopped already showed that
+            self.post(lambda: self.finish(data, error, voice))
+
+        if self.chat.wants_auto_compact() and not self.compacting:
+            self.post(lambda: setattr(self, "busy_label", "Compacting"))
+            self.compact_now(auto=True)
+        if self.provider != "claude":
+            if scoped is not None:
+                tools = False
+                web = isinstance(scoped, str) and "WebSearch" in scoped
+            else:
+                tools = (self.tools_var.get() or bool(KEYWORDS.search(prompt))
+                         or (self.computer_mode != "off"
+                             and bool(COMPUTER_WORDS.search(prompt))))
+                if prompt.startswith(FORCE_PREFIX):
+                    tools, prompt = True, prompt[len(FORCE_PREFIX):]
+                web = tools
+            if tools:
+                self.post(lambda: setattr(self, "busy_label", "Using tools"))
+            session = (self.session_id if providers.session_provider(self.session_id)
+                       == self.provider else None)
+            sent = prompt if session else self.carry(prompt)
+            data, error = self.run_other(sent, tools, web, session, media)
+            if data:
+                data["used_tools"] = bool(tools)
+            done(data, error)
+            return
+        if scoped is not None:
+            tools: bool | str = scoped
+        else:
+            tools = (self.tools_var.get() or bool(KEYWORDS.search(prompt))
+                     or (self.computer_mode != "off" and bool(COMPUTER_WORDS.search(prompt))))
+            if prompt.startswith(FORCE_PREFIX):
+                tools, prompt = True, prompt[len(FORCE_PREFIX):]
+        if tools is True:
+            self.post(lambda: setattr(self, "busy_label", "Using tools"))
+        pc = self.computer_mode != "off"
+        session = self.session_id
+        sent = prompt
+        if tools is True and pc:
+            # A chat that never had the PC tools remembers "I can't reach the
+            # PC" and Haiku sticks to that, so it starts fresh instead.
+            if session and session != self.state.get("pc_session"):
+                session = None
+            sent = PC_ON_PREFIX + prompt
+        elif tools and session:
+            sent = TOOLS_ON_PREFIX + prompt
+        if not session:
+            sent = self.carry(sent)
+        data, error = self.run_claude(sent, tools, session)
+        first = (data or {}).get("pet_usage") or {}
+        # lite route asks for tools; a resumed lite chat can also make Haiku
+        # answer the marker in tools mode, so nudge it on in both cases
+        if data and data["result"].strip().rstrip(".") == ESCALATE \
+                and gen != self.stopped_gen:
+            self.post(lambda: setattr(self, "busy_label", "Using tools"))
+            tools = True
+            if pc and data["session_id"] != self.state.get("pc_session"):
+                # old chat without PC tools: ask again in a fresh one
+                data, error = self.run_claude(self.carry(PC_ON_PREFIX + prompt),
+                                              True, None)
+            else:
+                nudge = PC_ON_PREFIX + ESCALATE_NUDGE if pc else ESCALATE_NUDGE
+                data, error = self.run_claude(nudge, True, data["session_id"])
+        if data and first and data.get("pet_usage") is not first:  # escalated: 2 calls
+            u = data["pet_usage"]
+            data["pet_usage"] = {**u, "in": u["in"] + first["in"],
+                                 "out": u["out"] + first["out"]}
+        if data and tools is True and pc:
+            self.state["pc_session"] = data.get("session_id")  # saved by finish
+        if data:
+            data["used_tools"] = bool(tools)
+        done(data, error)
+
