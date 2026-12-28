@@ -3093,3 +3093,244 @@ class ClaudePet:
         tk.Label(body, text=why, bg=PANEL_BG, fg=MUTED, font=self.font_small, anchor="w",
                  justify="left", wraplength=wrap).pack(fill="x", padx=4)
 
+        # notes
+        body = self.hack_section(page, "🗒 Notes")
+        notes = tk.Text(body, height=4, wrap="word", bg=INPUT_BG, fg=PANEL_FG, relief="flat",
+                        font=self.font_small, **CARET, highlightthickness=0, padx=6, pady=4,
+                        selectbackground=ACCENT_DARK)
+        notes.pack(fill="x", padx=4, pady=(0, 8))
+        notes.insert("1.0", ws.get("notes", ""))
+        notes.bind("<KeyRelease>", lambda _e: self.hack_notes_changed(eid, notes))
+        self.hack_inputs.append(notes)
+
+        def wheel(w: tk.Widget) -> None:
+            if not isinstance(w, tk.Text):
+                w.bind("<MouseWheel>", self.scroll_hacks)
+            for c in w.winfo_children():
+                wheel(c)
+        wheel(page)
+        self.hack_list.update_idletasks()
+        height = min(self.hack_list.winfo_reqheight(), HACKS_MAX_LIST_PX + 120)
+        self.hack_canvas.configure(height=height, scrollregion=(
+            0, 0, HACKS_WIDTH, self.hack_list.winfo_reqheight()))
+        self.hacks_count.configure(text="workspace")
+        if self.fx.shown(self.hacks_win):
+            self.place_popups()
+
+    # --- workspace actions ---
+    def hack_check(self, eid: str, item_id: str) -> None:
+        event = self.hack_event(eid)
+        if not event:
+            return
+        ws = self.hack_ws(event)
+        hackmode.toggle_item(ws, item_id)
+        self.save_hack_data()
+        done_n, total = hackmode.readiness(ws)
+        if done_n == total and total:
+            self.happy_until = self.sparkle_until = time.time() + 3
+            self.start_hop(0.5, 8 * ZOOM)
+        else:
+            self.start_hop(0.3, 3 * ZOOM)
+        self.render_hacks()
+
+    def hack_uncheck_remove(self, eid: str, item_id: str) -> None:
+        event = self.hack_event(eid)
+        if event:
+            hackmode.remove_item(self.hack_ws(event), item_id)
+            self.save_hack_data()
+            self.render_hacks()
+
+    def hack_add_item(self, eid: str, text: str) -> None:
+        event = self.hack_event(eid)
+        if event and text.strip():
+            hackmode.add_item(self.hack_ws(event), text)
+            self.save_hack_data()
+            self.render_hacks()
+
+    def hack_notes_changed(self, eid: str, widget: tk.Text) -> None:
+        job = getattr(self, "hack_notes_job", None)
+        if job:
+            self.root.after_cancel(job)
+
+        def store() -> None:
+            event = self.hack_event(eid)
+            if event:
+                self.hack_ws(event)["notes"] = widget.get("1.0", "end-1c")
+                self.save_hack_data()
+        self.hack_notes_job = self.root.after(700, store)
+
+    def hack_link_mode(self, on: bool) -> None:
+        self.hack_linking = on
+        self.render_hacks()
+
+    def link_hack_project(self, eid: str, path: str) -> None:
+        event = self.hack_event(eid)
+        if not event:
+            return
+        self.hack_ws(event)["project"] = path
+        self.hack_linking = False
+        self.save_hack_data()
+        self.render_hacks()
+
+    def browse_hack_project(self, eid: str) -> None:
+        path = filedialog.askdirectory(title="Folder you build this hackathon in",
+                                       initialdir=str(projects.ROOTS[0])
+                                       if projects.ROOTS else str(Path.home()))
+        if path:
+            self.link_hack_project(eid, str(Path(path)))
+
+    def open_hack_project(self, ws: dict) -> None:
+        path = Path(ws["project"])
+        if not path.is_dir():
+            self.set_hack_status("That folder is gone. Link it again.", RED_SOFT)
+            return
+        try:
+            index = projects.load_index()
+        except (OSError, ValueError):
+            index = []
+        project = next((p for p in index if Path(p["path"]) == path), None)
+        if project is None:
+            project = projects.describe(path, path.parent)
+        self.open_project(project, "", path.name, direct=True)
+
+    def toggle_hack_coach(self, eid: str) -> None:
+        event = self.hack_event(eid)
+        if event:
+            ws = self.hack_ws(event)
+            ws["coach"] = not ws.get("coach")
+            self.save_hack_data()
+            self.render_hacks()
+
+    def set_hack_mode(self, eid: str | None) -> None:
+        """Turn hackathon mode on for one event (or off with None)."""
+        if eid:
+            event = self.hack_event(eid)
+            if not event:
+                return
+            self.hack_data["active"] = eid
+            ws = self.hack_ws(event)
+            self.hack_milestone_check = 0.0
+            self.happy_until = self.sparkle_until = time.time() + 2.5
+            self.start_hop(0.5, 8 * ZOOM)
+            msg = (f"⚡ **Hackathon mode: {event.get('name')}**\n"
+                   f"{hackmode.time_left_text(event, hackathons.utc_now())} to submit. "
+                   "I'll keep the countdown under me, nudge you at the big deadlines, "
+                   "and help in every chat with this hackathon in mind.")
+            if not ws.get("project"):
+                msg += "\nLink your project folder in the workspace to get the prompt coach."
+            self.save_hack_data()
+            self.set_hack_status(msg.replace("**", "").split("\n")[0], HACK_GREEN)
+        else:
+            self.hack_data.pop("active", None)
+            self.save_hack_data()
+            self.fx.hide(self.hack_badge)
+            self.set_hack_status("Hackathon mode off.")
+        self.render_hacks()
+
+    def start_hack_sprint(self, eid: str) -> None:
+        event = self.hack_event(eid)
+        if not event:
+            return
+        ws = self.hack_ws(event)
+        step = (hackmode.open_items(ws) or ["build"])[0]
+        text = f"⚡ {event.get('name')}: {step}"
+        task = next((t for t in self.tasks.items if t["text"] == text and not t["done"]), None)
+        if task is None:
+            task = self.tasks.add(text)
+        if not task:
+            return
+        if hackmode.active_id(self.hack_data) != eid:
+            self.set_hack_mode(eid)
+        if self.focus:
+            self.stop_focus()
+        self.fx.hide(self.hacks_win)
+        self.start_focus(task["id"])
+
+    def hack_helper(self, eid: str, key: str) -> None:
+        """Ask the pet's AI something about this hackathon, with its facts."""
+        event = self.hack_event(eid)
+        if not event or self.busy:
+            return
+        ws = self.hack_ws(event)
+        details = event.get("details") or {}
+        facts = (f"Hackathon: {event.get('name')} ({event.get('url')}). "
+                 f"Theme: {details.get('theme') or 'open'}. Prize: {details.get('prize') or '?'}. "
+                 f"Team: {details.get('teamSize') or '?'}. Mode: {details.get('mode') or '?'}. "
+                 f"Time left to submit: {hackmode.time_left_text(event, hackathons.utc_now())}. "
+                 f"Project folder: {ws.get('project') or 'not linked'}. "
+                 f"Checklist still open: {'; '.join(hackmode.open_items(ws)) or 'nothing'}. "
+                 f"My notes: {ws.get('notes') or 'none'}.")
+        asks = {
+            "ideas": "Give me 3 hackathon project ideas that could win this. For each: a "
+                     "one-line pitch, why judges would like it, the smallest demo-able MVP, "
+                     "and the tech to build it fast.",
+            "next": "Given the time left and my checklist, what exactly should I do next? "
+                    "Give an ordered plan for the remaining time, in time blocks, and what "
+                    "to cut if I fall behind.",
+            "readme": "Draft the README for my hackathon project: problem, solution, how it "
+                      "works, tech stack, setup steps, demo link placeholder, team. Look at "
+                      "the project folder if you can.",
+            "demo": "Write a 2-minute demo video script for my project: what to show on "
+                    "screen second by second, and the voice-over lines.",
+            "pitch": "Write a punchy 2-minute pitch for the judges: hook, problem, solution, "
+                     "demo moment, impact, ask.",
+            "judge": "Act as a tough hackathon judge. Score my project on innovation, "
+                     "technical depth, design, impact and presentation (1-10 each) from "
+                     "what you can see, and give the 3 fixes that would raise the score most.",
+        }
+        shown = {"ideas": "💡 Winning ideas", "next": "🧭 What next?", "readme": "📝 README draft",
+                 "demo": "🎬 Demo script", "pitch": "🎤 2-min pitch",
+                 "judge": "⚖ Judge my project"}[key]
+        self.fx.hide(self.hacks_win)
+        self.show_bar()
+        prompt = f"{facts}\n\n{asks[key]}"
+        uses_files = key in ("readme", "judge") and ws.get("project")
+        self.send(prompt, False, shown=f"{shown} · {event.get('name')}",
+                  route=False, scoped="Read,Glob,Grep" if uses_files else False)
+
+    # --- hackathon mode: badge, nudges, coach ---
+    def build_hack_badge(self) -> None:
+        self.hack_badge, inner = self.popup()
+        self.hack_badge_label = tk.Label(inner, text="", bg=PANEL_BG, fg=HACK_GREEN,
+                                         font=("Segoe UI Emoji", 9), padx=10, pady=3,
+                                         cursor="hand2")
+        self.hack_badge_label.pack()
+        self.hack_badge_label.bind(
+            "<Button-1>", lambda _e: self.open_hack(hackmode.active_id(self.hack_data)))
+        self.hack_badge_label.bind("<Enter>", lambda _e: self.hover_enter())
+
+    def hack_mode_tick(self) -> None:
+        """Every second: badge text and place, deadline nudges."""
+        eid = hackmode.active_id(self.hack_data)
+        event = self.hack_event(eid) if eid else None
+        if not event:
+            if eid:  # the hackathon was removed
+                self.set_hack_mode(None)
+            return
+        now = hackathons.utc_now()
+        kind, at = hackathons.phase(event, now)
+        urgent = hackathons.is_urgent(kind, at, now)
+        self.hack_badge_label.configure(text=hackmode.badge_text(event, now),
+                                        fg=RED_SOFT if urgent else HACK_GREEN)
+        covered = any(self.fx.shown(w) for w in (self.bar, self.hover)) or self.drag_start
+        if covered or self.focus:
+            self.fx.hide(self.hack_badge)
+        elif not self.fx.shown(self.hack_badge):
+            self.place_popups()
+            self.fx.show(self.hack_badge, slide=-1)
+        if now - self.hack_milestone_check < 30:
+            return
+        self.hack_milestone_check = now
+        ws = self.hack_ws(event)
+        due = hackmode.due_milestone(event, ws, now)
+        if due:
+            self.save_hack_data()
+            actions = [("Workspace", lambda: self.open_hack(eid))]
+            link = (event.get("links") or {}).get("submission") or event.get("url")
+            if link and due[0] <= 2:
+                actions.insert(0, ("Open submit page", lambda: osplat.open_path(link)))
+            done_n, total = hackmode.readiness(ws)
+            self.remind(f"⏰ **{event.get('name')}**\n{due[1]}\n"
+                        f"*Checklist: {done_n}/{total} ready.*", actions,
+                        speak=due[1], shake=due[0] <= 2)
+
