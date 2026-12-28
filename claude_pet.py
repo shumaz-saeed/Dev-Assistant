@@ -2874,3 +2874,222 @@ class ClaudePet:
         if self.hack_view is None:
             self.focus_input(self.hacks_win, self.hack_entry)
 
+    # ---------- hackathon workspace and hackathon mode ----------
+    def hack_event(self, eid: str | None) -> dict | None:
+        return next((e for e in hackathons.load() if e.get("id") == eid), None) if eid else None
+
+    def hack_ws(self, event: dict) -> dict:
+        return hackmode.workspace(self.hack_data, event)
+
+    def save_hack_data(self) -> None:
+        hackmode.save(self.hack_data)
+        active = self.hack_event(hackmode.active_id(self.hack_data))
+        ws = self.hack_data.get("events", {}).get(active["id"]) if active else None
+        self.hack_coach_dirs = ([ws["project"]] if ws and ws.get("coach")
+                                and ws.get("project") else [])
+
+    def open_hack(self, eid: str) -> None:
+        """Show one hackathon's workspace in the hackathons panel."""
+        self.hack_view = eid
+        self.hack_linking = False
+        if not self.fx.shown(self.hacks_win):
+            self.toggle_hacks()
+        else:
+            self.render_hacks()
+
+    def close_hack(self) -> None:
+        self.hack_view = None
+        self.render_hacks()
+
+    def hack_bar(self, parent: tk.Widget, fraction: float, urgent: bool, done: bool,
+                 width: int = HACKS_WIDTH - 40) -> None:
+        """The segmented gradient bar (shimmers via shimmer_hacks)."""
+        bar = tk.Canvas(parent, width=width, height=8, bg=PANEL_BG, highlightthickness=0)
+        bar.pack(fill="x", pady=(5, 3))
+        bar.create_rectangle(0, 2, width, 6, fill=HACK_TRACK, outline="")
+        lo, hi, glow = ((HACK_RED_FROM, HACK_RED_TO, HACK_RED_GLOW) if urgent else
+                        (HACK_DONE_FROM, HACK_DONE_TO, HACK_DONE_GLOW) if done else
+                        (HACK_FROM, HACK_TO, HACK_GLOW))
+        filled = round(HACK_BAR_SEGMENTS * max(0.0, min(1.0, fraction)))
+        seg = width / HACK_BAR_SEGMENTS
+        items, base = [], []
+        for i in range(filled):
+            color = lerp_color(lo, hi, i / max(1, HACK_BAR_SEGMENTS - 1))
+            items.append(bar.create_rectangle(i * seg, 1, (i + 1) * seg + 0.5, 7,
+                                              fill=color, outline=""))
+            base.append(color)
+        if filled:
+            self.hack_bars.append((bar, items, base, glow))
+
+    def hack_section(self, parent: tk.Widget, title: str, extra: str = "") -> tk.Frame:
+        head = tk.Frame(parent, bg=PANEL_BG)
+        head.pack(fill="x", padx=8, pady=(10, 2))
+        tk.Label(head, text=title, bg=PANEL_BG, fg=ACCENT, font=self.font_bold).pack(side="left")
+        if extra:
+            tk.Label(head, text=extra, bg=PANEL_BG, fg=MUTED,
+                     font=self.font_small).pack(side="left", padx=8)
+        body = tk.Frame(parent, bg=PANEL_BG)
+        body.pack(fill="x", padx=8)
+        return body
+
+    def render_hack_detail(self, event: dict, now: float) -> None:
+        """Everything about one hackathon: clock, links, project, checklist,
+        notes, focus, AI helpers, hackathon mode and the prompt coach."""
+        self.hack_add_frame.pack_forget()
+        self.hack_inputs = []
+        ws = self.hack_ws(event)
+        eid = event["id"]
+        kind, at = hackathons.phase(event, now)
+        urgent = hackathons.is_urgent(kind, at, now)
+        active = hackmode.active_id(self.hack_data) == eid
+        details = event.get("details") or {}
+        page = self.hack_list
+        wrap = HACKS_WIDTH - 30
+
+        nav = tk.Frame(page, bg=PANEL_BG)
+        nav.pack(fill="x", padx=4, pady=(2, 0))
+        self.icon_button(nav, "‹ All hackathons", self.close_hack, side="left")
+        self.icon_button(nav, "⚡ Hackathon mode ON" if active else "⚡ Start hackathon mode",
+                         lambda: self.set_hack_mode(None if active else eid),
+                         fg=HACK_GREEN if active else ACCENT, side="right")
+
+        tk.Label(page, text=event.get("name", "Hackathon"), bg=PANEL_BG,
+                 fg=RED_SOFT if urgent else ACCENT_HOVER, anchor="w", justify="left",
+                 font=(self.font[0], 13, "bold"), wraplength=wrap).pack(fill="x", padx=8,
+                                                                       pady=(4, 0))
+        clock = tk.Label(page, text=hackathons.countdown(event, kind, at, now), bg=PANEL_BG,
+                         fg=RED_SOFT if urgent else PANEL_FG, anchor="w",
+                         font=(self.font[0], 11, "bold"))
+        clock.pack(fill="x", padx=8)
+        self.hack_clocks.append((clock, event))
+        fraction = hackathons.progress(event, kind, at, now)
+        if fraction is not None:
+            holder = tk.Frame(page, bg=PANEL_BG)
+            holder.pack(fill="x", padx=8)
+            self.hack_bar(holder, fraction, urgent, kind == "submitted")
+
+        def when(key: str) -> str:
+            t = hackathons._instant(event.get(key))
+            return time.strftime("%a %d %b, %I:%M %p", time.localtime(t)) if t else "?"
+        dates = [f"Register by {when('registrationDeadline')}" if not event.get("isRegistered")
+                 else "Registered ✓",
+                 f"Starts {when('start')}", f"Submit by {when('submissionDeadline')}"]
+        tk.Label(page, text="\n".join(dates), bg=PANEL_BG, fg=MUTED, font=self.font_small,
+                 anchor="w", justify="left").pack(fill="x", padx=8, pady=(2, 0))
+        facts = [str(v) for v in (details.get("mode"), details.get("location"),
+                                  details.get("prize"),
+                                  f"Team {details['teamSize']}" if details.get("teamSize")
+                                  else None) if v]
+        if facts:
+            tk.Label(page, text="  ·  ".join(facts), bg=PANEL_BG, fg=MUTED,
+                     font=self.font_small, anchor="w", justify="left",
+                     wraplength=wrap).pack(fill="x", padx=8)
+        if details.get("theme"):
+            tk.Label(page, text=f"Theme: {details['theme']}", bg=PANEL_BG, fg=PANEL_FG,
+                     font=self.font_small, anchor="w", justify="left",
+                     wraplength=wrap).pack(fill="x", padx=8, pady=(2, 0))
+
+        links = tk.Frame(page, bg=PANEL_BG)
+        links.pack(fill="x", padx=4, pady=(4, 0))
+        lk = event.get("links") or {}
+        for label, url in (("Page ↗", event.get("url")), ("Register ↗", lk.get("registration")),
+                           ("Submit ↗", lk.get("submission")),
+                           ("Community ↗", details.get("community"))):
+            if url:
+                self.icon_button(links, label, lambda u=url: osplat.open_path(u), fg=ACCENT,
+                                 side="left")
+        self.icon_button(links, "Submitted ✓" if event.get("isSubmitted") else "Mark submitted",
+                         lambda: self.mark_hack(eid, isSubmitted=not event.get("isSubmitted")),
+                         fg=HACK_GREEN if event.get("isSubmitted") else MUTED, side="right")
+
+        # project folder
+        body = self.hack_section(page, "📁 Project")
+        if ws.get("project"):
+            row = tk.Frame(body, bg=PANEL_BG)
+            row.pack(fill="x")
+            tk.Label(row, text=Path(ws["project"]).name, bg=PANEL_BG, fg=PANEL_FG,
+                     font=self.font_small).pack(side="left", padx=(4, 0))
+            self.icon_button(row, "Change", lambda: self.hack_link_mode(True), side="right")
+            self.icon_button(row, "Open in editor", lambda: self.open_hack_project(ws),
+                             fg=ACCENT, side="right")
+        if not ws.get("project") or self.hack_linking:
+            tk.Label(body, text="Link the folder you build this in. The coach watches "
+                     "Claude Code prompts there.", bg=PANEL_BG, fg=MUTED,
+                     font=self.font_small, anchor="w", justify="left",
+                     wraplength=wrap).pack(fill="x", padx=4)
+            picks = tk.Frame(body, bg=PANEL_BG)
+            picks.pack(fill="x")
+            try:
+                guesses = hackmode.guess_project(event, projects.load_index())
+            except (OSError, ValueError):
+                guesses = []
+            for proj in guesses[:4]:
+                self.icon_button(picks, f"📁 {proj['name']}",
+                                 lambda pth=proj["path"]: self.link_hack_project(eid, pth),
+                                 fg=ACCENT_HOVER, side="top", anchor="w")
+            self.icon_button(picks, "Browse…", lambda: self.browse_hack_project(eid),
+                             fg=ACCENT, side="top", anchor="w")
+
+        # checklist
+        done_n, total = hackmode.readiness(ws)
+        body = self.hack_section(page, "✅ Submission checklist", f"{done_n}/{total} ready")
+        if total:
+            self.hack_bar(body, done_n / total, False, done_n == total, width=HACKS_WIDTH - 50)
+        for item in ws["checklist"]:
+            row = tk.Frame(body, bg=PANEL_BG)
+            row.pack(fill="x")
+            box = tk.Label(row, text=("☑  " if item["done"] else "☐  ") + item["text"],
+                           bg=PANEL_BG, fg=MUTED if item["done"] else PANEL_FG,
+                           font=self.font_small + (("overstrike",) if item["done"] else ()),
+                           anchor="w", justify="left", wraplength=wrap - 40, cursor="hand2")
+            box.pack(side="left", fill="x", expand=True, padx=(4, 0), pady=1)
+            box.bind("<Button-1>", lambda _e, i=item["id"]: self.hack_check(eid, i))
+            self.icon_button(row, "✕", lambda i=item["id"]: self.hack_uncheck_remove(eid, i),
+                             side="right")
+        add = tk.Entry(body, bg=INPUT_BG, fg=PANEL_FG, relief="flat", font=self.font_small,
+                       **CARET, highlightthickness=0, selectbackground=ACCENT_DARK)
+        add.pack(fill="x", padx=4, pady=(4, 0), ipady=4)
+        add.insert(0, "")
+        add.bind("<Return>", lambda _e: self.hack_add_item(eid, add.get()))
+        self.hack_inputs.append(add)
+        tk.Label(body, text="Type an item and press Enter to add it", bg=PANEL_BG, fg=MUTED,
+                 font=self.font_small, anchor="w").pack(fill="x", padx=4)
+
+        # focus
+        mins = ws.get("focus_minutes", 0)
+        body = self.hack_section(page, "🎯 Focus",
+                                 f"{ws.get('sprints', 0)} sprints · {mins // 60}h {mins % 60}m")
+        nxt = (hackmode.open_items(ws) or ["build"])[0]
+        self.icon_button(body, f"Start a {self.focus_minutes()} min sprint on: {nxt}",
+                         lambda: self.start_hack_sprint(eid), fg=ACCENT, side="top",
+                         anchor="w")
+
+        # AI helpers
+        body = self.hack_section(page, "🤖 Helpers")
+        line = body
+        for i, (label, key) in enumerate((("💡 Winning ideas", "ideas"), ("🧭 What next?", "next"),
+                                          ("📝 README draft", "readme"),
+                                          ("🎬 Demo script", "demo"),
+                                          ("🎤 2-min pitch", "pitch"),
+                                          ("⚖ Judge my project", "judge"))):
+            if i % 3 == 0:  # three per line
+                line = tk.Frame(body, bg=PANEL_BG)
+                line.pack(fill="x")
+            self.icon_button(line, label, lambda k=key: self.hack_helper(eid, k),
+                             fg=ACCENT_HOVER, side="left", padx=1, pady=1)
+
+        # prompt coach
+        body = self.hack_section(page, "💬 Prompt coach",
+                                 f"{ws.get('coached', 0)} prompts coached")
+        on = bool(ws.get("coach"))
+        self.icon_button(body, ("● On" if on else "○ Off")
+                         + " · coach my Claude Code prompts in this project",
+                         lambda: self.toggle_hack_coach(eid), fg=HACK_GREEN if on else MUTED,
+                         side="top", anchor="w")
+        why = ("Works while hackathon mode is on and a project is linked. Each prompt "
+               "you send there goes to the cheapest model for a sharper version.")
+        if not self.watch_var.get():
+            why += " Turn on the Claude Code session watcher in the menu too."
+        tk.Label(body, text=why, bg=PANEL_BG, fg=MUTED, font=self.font_small, anchor="w",
+                 justify="left", wraplength=wrap).pack(fill="x", padx=4)
+
