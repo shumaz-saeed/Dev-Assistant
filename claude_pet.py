@@ -4191,3 +4191,234 @@ class ClaudePet:
                 pass
             time.sleep(WATCH_POLL_SECONDS)
 
+    def watch_update(self, events: list[tuple], running: list[dict],
+                     writes: dict[str, float]) -> None:
+        if not self.watching:
+            return
+        self.cc_running = running
+        self.cc_writes = writes
+        for kind, sid, project, acct, detail, took in events:
+            who = f"Claude ({acct})" if acct else "Claude"
+            if kind == "prompt":
+                self.coach_prompt_event(detail, project)
+            elif kind == "finish":
+                self.cc_waiting.pop(sid, None)
+                if took >= 3:
+                    self.celebrate(sid)
+            elif kind == "interrupted":
+                self.cc_waiting.pop(sid, None)
+            elif kind == "tests_passed":
+                self.celebrate(sid, hop=False)
+            elif kind == "tool_error":
+                self.worried_until = max(self.worried_until, time.time() + 2.5)
+            elif kind in ("tests_failed", "api_error"):
+                self.worried_until = time.time() + 6
+                self.start_shake(0.6)
+                if self.busy or not self.cc_var.get():
+                    continue
+                title = ("Tests failed" if kind == "tests_failed"
+                         else f"{who} stopped: {detail}")
+                md = f"😟 **{title}** in **{project}**"
+                if kind == "tests_failed" and detail:
+                    md += f"\n> {detail}"
+                actions = []
+                if self.cc_pids.get(sid):
+                    actions = [("Go to it", lambda s=sid: self.cc_focus(
+                        {"pids": self.cc_pids.get(s, [])}))]
+                self.cc_show(md, actions, shake=True, auto_hide=25)
+
+    def celebrate(self, session: str, hop: bool = True) -> None:
+        """Happy face with sparkles, once per finish (hook + watcher agree)."""
+        now = time.time()
+        if now - self.celebrated.get(session, 0) < 8:
+            return
+        self.celebrated[session] = now
+        self.last_active = now
+        self.happy_until = self.sparkle_until = now + 2.5
+        self.worried_until = 0.0
+        if hop:
+            self.start_hop(0.42, 6 * ZOOM)
+
+    def cc_track(self, event: dict) -> None:
+        """Hook events: remember each session's window, start/stop waving."""
+        sid = event.get("session", "")
+        if event.get("pids"):
+            self.cc_pids[sid] = event["pids"]
+        if event.get("kind") == "Stop":
+            self.cc_waiting.pop(sid, None)
+            if self.watching:
+                self.celebrate(sid)
+            return
+        message = (event.get("message") or "").lower()
+        if (self.watching and event.get("kind") == "Notification"
+                and (event.get("type") == "permission_prompt" or "permission" in message)):
+            self.cc_waiting[sid] = {"event": event, "since": event.get("time", time.time()),
+                                    "hwnd": None}
+            self.next_wave_hop = 0.0
+            self.last_active = time.time()
+
+    def check_waiting(self) -> None:
+        """Stop waving once you look at the session, answer it, or it moves on."""
+        if not self.cc_waiting:
+            return
+        now = time.time()
+        fg = osplat.foreground_app()[2] if not osplat.IS_WINDOWS else (
+            ctypes.windll.user32.GetForegroundWindow())
+        for sid, wait in list(self.cc_waiting.items()):
+            if wait["hwnd"] is None:
+                wait["hwnd"] = cc_find_window(
+                    [int(p) for p in wait["event"].get("pids", [])]) or 0
+            looked = wait["hwnd"] and fg == wait["hwnd"] and now - wait["since"] > 1.5
+            moved_on = self.cc_writes.get(sid, 0) > wait["since"] + 3
+            if looked or moved_on or now - wait["since"] > WAIT_MAX_SECONDS:
+                self.cc_waiting.pop(sid, None)
+
+    # ---------- usage meter ----------
+    def usage_loop(self) -> None:
+        """Worker thread: rebuild the usage summary every minute (or on demand)."""
+        tokens = usage.ClaudeTokens()
+        while True:
+            try:
+                snap = usage.snapshot(tokens)
+                self.post(lambda s=snap: self.usage_update(s))
+            except Exception:  # unreadable logs: try again next time
+                pass
+            self.usage_now.wait(USAGE_POLL_SECONDS)
+            self.usage_now.clear()
+            time.sleep(1.5)  # let the provider's own logs land first
+
+    def usage_entry(self, provider: str | None = None) -> dict:
+        return self.usage.get(provider or self.provider) or {}
+
+    def usage_update(self, snap: dict) -> None:
+        self.usage = snap
+        if self.usage_ring.shown:
+            self.show_usage_ring()
+        self.warn_usage()
+
+    def warn_usage(self) -> None:
+        """One bubble per limit window when it passes 80% and 95%."""
+        names = {"claude": "Claude Code", "codex": "Codex"}
+        for provider in dict.fromkeys(("claude", "codex", self.provider)):
+            entry = self.usage.get(provider) or {}
+            wins = dict(entry.get("windows") or {})
+            if not wins and entry.get("pct") is not None:
+                wins = {"day": {"pct": entry["pct"], "resets_at": time.strftime("%Y-%m-%d")}}
+            for key, win in wins.items():
+                level = max((lv for lv in usage.WARN_AT if win["pct"] >= lv), default=0)
+                tag = f"{provider}:{key}:{win.get('resets_at')}:{level}"
+                if not level or tag in self.usage_warned:
+                    continue
+                self.usage_warned = (self.usage_warned + [tag])[-40:]
+                self.state["usage_warned"] = self.usage_warned
+                save_state(self.state)
+                if self.busy:
+                    continue
+                label = usage.WINDOWS.get(key, "daily")
+                when = usage.reset_text(win.get("resets_at"))
+                name = names.get(provider) or providers.SHORT.get(provider, provider)
+                md = f"⚠️ **{name}** {label} limit at **{win['pct']:.0f}%**"
+                if when:
+                    md += f", resets {when}"
+                self.worried_until = time.time() + 4
+                self.cc_show(md, [("Show usage", self.show_usage)], shake=True,
+                             auto_hide=30, tag="Usage")
+                return
+
+    def show_usage_ring(self) -> None:
+        """Ring around the pet: how full the current AI's tightest limit is."""
+        if not self.usage_var.get() or self.ring.shown:
+            self.usage_ring.hide()
+            return
+        progress, text = usage.ring_text(self.usage_entry())
+        colors = next(c for below, c in USAGE_COLORS if progress * 100 < below)
+        self.place_ring()
+        self.usage_ring.set(progress, text, False, colors)
+        self.usage_ring.show()
+        self.usage_ring.win.attributes("-topmost", True)
+        self.root.lift()
+
+    def show_usage(self) -> None:
+        """Usage panel: limits and today's use for every AI with data."""
+        self.usage_now.set()
+        names = {**providers.PROVIDERS, "claude": "Claude Code", "codex": "Codex"}
+        order = [self.provider] + [p for p in names if p != self.provider]
+        parts = [usage.describe(p, names[p], self.usage[p]) for p in order
+                 if p in self.usage and (p == self.provider or self.usage[p].get("windows")
+                                         or self.usage[p].get("tokens")
+                                         or self.usage[p].get("requests"))]
+        claude = self.usage.get("claude") or {}
+        if not claude.get("windows"):
+            parts.append("Claude Code limits show here once the status line "
+                         "is connected (Usage meter → Connect…) and a session runs.")
+        self.cc_show("\n\n".join(parts) or "No usage yet today.", [], shake=False,
+                     auto_hide=None, tag="Usage")
+        self.happy_until = 0.0
+
+    def connect_status_line(self) -> None:
+        done, skipped = usage.install_status_line()
+        msg = f"Claude Code status line set for {done} account(s)."
+        if skipped:
+            msg += f" {skipped} already had their own status line, left as is."
+        self.status(msg + " Limits appear after the next Claude Code reply.", "info")
+
+    # ---------- wake word ----------
+    def start_wake(self) -> None:
+        if self.wake or not self.wake_var.get() or wake is None or LiveListener is None:
+            return
+        if wake.available():
+            return
+        self.wake = wake.WakeWord(
+            on_wake=lambda phrase: self.post(lambda: self.on_wake(phrase)),
+            on_error=lambda msg: self.post(lambda: self.wake_error(msg)))
+        self.wake.start()
+
+    def stop_wake(self) -> None:
+        if self.wake:
+            self.wake.stop()
+            self.wake = None
+
+    def on_wake_toggle(self) -> None:
+        self.save_flag("wake_word", self.wake_var)
+        if not self.wake_var.get():
+            self.stop_wake()
+            return
+        problem = (wake.available() if wake else "Wake word needs numpy.") or (
+            "" if LiveListener else "Voice needs the pet's .venv (faster-whisper).")
+        if problem:
+            self.status(problem, "error")
+            return
+        self.start_wake()
+        self.status('Say "Hey Bob" and ask away.', "info")
+
+    def wake_error(self, message: str) -> None:
+        self.wake = None
+        self.status(message, "error")
+
+    def on_wake(self, _phrase: str) -> None:
+        """ "Hey Bob": open the box and listen; a pause sends the question."""
+        if (self.busy or self.listening or self.finishing or self.snipping
+                or self.drag_start):
+            return  # tick un-pauses the wake word once the pet is free
+        self.last_active = time.time()
+        self.wake_session = True
+        self.start_hop(0.3, 4 * ZOOM)
+        self.talk()
+        if self.wake_job:
+            self.root.after_cancel(self.wake_job)
+        self.wake_job = self.root.after(WAKE_SILENCE_MS, self.wake_timeout)
+
+    def wake_phrase(self, gen: int) -> None:
+        """A finished phrase after the wake word: send it."""
+        if gen != self.listen_gen or not self.listening or not self.wake_session:
+            return
+        if self.entry_text().strip():
+            self.send_pending = True
+            self.stop_listening()
+
+    def wake_timeout(self) -> None:
+        self.wake_job = None
+        if self.wake_session and self.listening and not self.entry_text().strip():
+            self.cancel_listening()
+            self.fx.hide(self.bar)
+
