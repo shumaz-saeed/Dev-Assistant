@@ -3760,3 +3760,228 @@ class ClaudePet:
             prompt = f"{q}\n\n<text>\n{att['text']}\n</text>"
             self.send(prompt, False, scoped=False, shown=f"📝 {att['label']}: {q}")
 
+    def offer_attachment(self, att: dict, title: str, actions: dict) -> None:
+        """Bubble with one-click actions, plus "Ask…" for your own question."""
+        self.set_attachment(att)
+        buttons = [(name, lambda q=q: self.ask_attachment(q))
+                   for name, q in actions.items()]
+        buttons.append(("Ask…", self.show_bar))
+        self.cc_show(title, buttons, shake=False, auto_hide=None, tag="Drop")
+
+    # drag & drop (tkinterdnd2)
+    def enable_drops(self) -> None:
+        if TkinterDnD is None:
+            return
+        try:
+            TkinterDnD._require(self.root)
+            for widget in (self.canvas, self.entry):
+                widget.drop_target_register(DND_FILES, DND_TEXT)
+                widget.dnd_bind("<<DropEnter>>", self.on_drop_enter)
+                widget.dnd_bind("<<DropLeave>>", self.on_drop_leave)
+                widget.dnd_bind("<<Drop>>", self.on_drop)
+        except (tk.TclError, RuntimeError):
+            pass  # tkdnd failed to load: everything else still works
+
+    def on_drop_enter(self, event: tk.Event) -> str:
+        self.drop_hover = True
+        self.last_active = time.time()
+        return event.action
+
+    def on_drop_leave(self, event: tk.Event) -> str:
+        self.drop_hover = False
+        return event.action
+
+    def on_drop(self, event: tk.Event) -> str:
+        self.drop_hover = False
+        if self.busy:
+            self.status("Busy answering, drop it again in a moment.", "info")
+            return event.action
+        data = event.data or ""
+        try:
+            parts = [p for p in self.root.tk.splitlist(data) if p]
+        except tk.TclError:
+            parts = []
+        paths = [p for p in parts if Path(p).exists()]
+        if paths and len(paths) == len(parts):
+            self.drop_files(paths)
+        elif data.strip():
+            self.drop_text(data)
+        return event.action
+
+    def drop_files(self, paths: list[str]) -> None:
+        paths = [str(Path(p)) for p in paths[:5]]
+        first = Path(paths[0])
+        if len(paths) == 1 and first.suffix.lower() in IMAGE_EXTS:
+            att = {"kind": "image", "path": paths[0], "label": f"🖼 {first.name}"}
+            self.offer_attachment(att, f"🖼 **{first.name}**: what should I do?",
+                                  SHOT_ACTIONS)
+            return
+        name = first.name + (f" +{len(paths) - 1}" if len(paths) > 1 else "")
+        att = {"kind": "files", "paths": paths, "label": f"📄 {name}"}
+        self.offer_attachment(att, f"📄 **{name}**: what should I do?", DROP_ACTIONS)
+
+    def drop_text(self, text: str) -> None:
+        text = text.strip()[:DROP_TEXT_LIMIT]
+        flat = " ".join(text.split())
+        label = "“" + (flat[:28] + "…" if len(flat) > 28 else flat) + "”"
+        att = {"kind": "text", "text": text, "label": f"📝 {label}"}
+        words = len(text.split())
+        self.offer_attachment(att, f"📝 **{words} words** of text: what should I do?",
+                              DROP_ACTIONS)
+
+    # screenshot ask (Ctrl+Alt+S)
+    def snip(self) -> None:
+        if self.snipping:
+            return
+        self.snipping = True
+        for win in (self.hover, self.bubble, self.history, self.tasks_win):
+            self.fx.hide(win)
+        self.root.after(140, lambda: SnipOverlay(self.root, ACCENT, self.font,
+                                                 self.snip_done))
+
+    def snip_done(self, rect: tuple[int, int, int, int] | None) -> None:
+        if rect is None:
+            self.snipping = False
+            return
+        # let the overlay disappear from the screen before capturing
+        self.root.after(120, lambda: self.snip_capture(rect))
+
+    def snip_capture(self, rect: tuple[int, int, int, int]) -> None:
+        self.snipping = False
+        try:
+            path = save_shot(SHOTS_DIR, *rect)
+        except OSError as exc:
+            self.status(f"Couldn't save the screenshot: {exc}", "error")
+            return
+        att = {"kind": "image", "path": str(path),
+               "label": f"📷 Screenshot  {rect[2]}×{rect[3]}"}
+        hint = "📷 **Got it.** Ask anything, or:"
+        if self.provider == "groq":
+            hint = ("📷 **Got it.** Groq can't see images — switch to Gemini or "
+                    "Claude Code to ask about this screenshot.")
+        self.offer_attachment(att, hint, SHOT_ACTIONS)
+        self.show_bar()
+
+    # ---------- morning briefing and news updates ----------
+    def brief_poll(self) -> None:
+        """The morning briefing at the first activity of the day, then a news
+        update every NEWS_GAP_S while you're at the PC, NEWS_PER_DAY in all."""
+        try:
+            today = time.strftime("%Y-%m-%d")
+            if (self.brief_var.get() and time.localtime().tm_hour >= BRIEF_HOUR
+                    and idle_seconds() < BRIEF_IDLE_MAX
+                    and not self.busy and not self.briefing):
+                if self.state.get("briefing_day") != today:
+                    self.start_briefing()
+                elif (self.state.get("news_runs", 1) < NEWS_PER_DAY
+                        and time.time() - self.state.get("news_last", 0) >= NEWS_GAP_S):
+                    self.start_briefing(update=True)
+        finally:
+            self.root.after(BRIEF_POLL_MS, self.brief_poll)
+
+    def start_briefing(self, update: bool = False) -> None:
+        """Tasks plus the top AI & tech news. An `update` is news only, from
+        items published since the last briefing, and shows nothing if there
+        are none."""
+        if self.briefing or not self.linked():
+            return
+        self.briefing = True
+        today = time.strftime("%Y-%m-%d")
+        last = self.state.get("briefing_day")
+        week_ago = time.strftime("%Y-%m-%d", time.localtime(time.time() - 7 * 86400))
+        yesterday = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
+        since = last if last and week_ago <= last < today else yesterday
+        after = self.state.get("news_last", 0) if update else 0
+        if update:
+            since = today
+            self.state["news_runs"] = self.state.get("news_runs", 0) + 1
+        else:
+            self.state["briefing_day"] = today
+            self.state["news_runs"] = 1
+        self.state["news_last"] = time.time()
+        save_state(self.state)
+        head = "" if update else self.briefing_head()
+        count = NEWS_UPDATE_COUNT if update else 5
+        if not update:
+            self.cc_show(head + "\n\n_🛰 Fetching today's AI & tech news…_", [],
+                         shake=False, auto_hide=None, tag="Briefing")
+
+        def work() -> None:
+            # Real feeds, read by the pet; the model only picks and explains
+            # items by number, so links and dates can't be made up.
+            # Stories shown in recent briefings are skipped, so a re-dated
+            # old article can't come back as today's news.
+            items = news.collect(seen=self.state.get("news_seen") or {})
+            if update:
+                items = [i for i in items if i["date"].timestamp() >= after]
+                if not items:  # nothing new since the last one: stay quiet
+                    self.post(lambda: setattr(self, "briefing", False))
+                    return
+            if not items:
+                self.post(lambda: self.brief_done(
+                    head, None, "no news feed could be reached"))
+                return
+            count_now = min(count, len(items))
+            shown: list[dict] = []
+            text = ""
+            for attempt in range(2):  # one retry: a single failed call shouldn't
+                if attempt:           # leave the day with the plain fallback
+                    time.sleep(20)
+                data, error = self.run_model(news.pick_prompt(items, since, count_now),
+                                             "", None, live=False)
+                text = news.render(data["result"], items, shown) if data else ""
+                if text:
+                    break
+            if data and text:
+                data["result"] = text
+            else:  # the model failed: ranked headlines, still with real links
+                note = "\n_(AI picks unavailable, so these are the top headlines.)_"
+                data = {"result": news.fallback(items, since, count_now, shown) + note,
+                        "session_id": None}
+                error = None
+            seen = news.remember(self.state.get("news_seen") or {}, shown, today)
+            self.post(lambda: (self.state.update(news_seen=seen), save_state(self.state)))
+            self.post(lambda: self.brief_done(head, data, error, update))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def briefing_head(self) -> str:
+        hour = time.localtime().tm_hour
+        hello = ("Good morning" if hour < 12 else
+                 "Good afternoon" if hour < 17 else "Good evening")
+        pending = self.tasks.ordered()
+        pending = [t for t in pending if not t["done"]]
+        if not pending:
+            return f"☀️ **{hello}!** No open tasks. Fresh start."
+        lines = [f"- {t['text']}" + (f"  _(due {t['due']})_" if t.get("due") else "")
+                 for t in pending[:5]]
+        more = f"\n- _…and {len(pending) - 5} more_" if len(pending) > 5 else ""
+        word = "task" if len(pending) == 1 else "tasks"
+        return f"☀️ **{hello}!** {len(pending)} open {word}:\n" + "\n".join(lines) + more
+
+    def brief_done(self, head: str, data: dict | None, error: str | None,
+                   update: bool = False) -> None:
+        if self.busy:  # don't cover an answer you're waiting for
+            self.root.after(2000, lambda: self.brief_done(head, data, error, update))
+            return
+        self.briefing = False
+        if data:
+            self.brief_session = data.get("session_id")
+            news = data["result"].strip()
+        else:
+            news = f"_Couldn't fetch the news: {error}_"
+        if update:
+            md = f"**🛰 AI & tech news update**\n{news}"
+            self.append("claude", md + "\n", who="News update 🛰")
+            actions = [("Ask more", self.brief_followup)]
+        else:
+            md = f"{head}\n\n**🛰 AI & tech news**\n{news}"
+            self.append("claude", md + "\n", who="Morning briefing ☀️")
+            actions = [("Ask more", self.brief_followup), ("Open tasks", self.toggle_tasks)]
+        if not data:
+            actions = [("Retry", lambda: self.start_briefing())]
+        self.cc_show(md, actions, shake=False, auto_hide=None, tag="Briefing")
+        if self.speak_var.get():
+            self.speak("News update." if update
+                       else head.split("\n", 1)[0].replace("*", ""))
+
