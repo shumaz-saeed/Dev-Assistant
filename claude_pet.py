@@ -2655,3 +2655,222 @@ class ClaudePet:
                 self.guard.snooze_until = 0
                 self.last_reminder = time.time()
 
+    def delete_task(self, task_id: str) -> None:
+        self.tasks.delete(task_id)
+        self.render_tasks()
+
+    def clear_done(self) -> None:
+        self.tasks.clear_done()
+        self.render_tasks()
+
+    # ---------- hackathons panel (shared with the hack-clock mod) ----------
+    def build_hacks(self) -> None:
+        self.hacks_win, inner = self.popup()
+        header = tk.Frame(inner, bg=PANEL_BG)
+        header.pack(fill="x", padx=12, pady=(10, 6))
+        tk.Label(header, text="Hackathons", bg=PANEL_BG, fg=ACCENT,
+                 font=self.font_bold).pack(side="left")
+        self.hacks_count = tk.Label(header, text="", bg=PANEL_BG, fg=MUTED,
+                                    font=self.font_small)
+        self.hacks_count.pack(side="left", padx=8)
+        self.icon_button(header, "✕", lambda: self.fx.hide(self.hacks_win),
+                         side="right")
+
+        add = self.hack_add_frame = tk.Frame(inner, bg=INPUT_BG)
+        add.pack(fill="x", padx=12, pady=(0, 4))
+        tk.Label(add, text="+", bg=INPUT_BG, fg=ACCENT,
+                 font=(self.font[0], 12, "bold")).pack(side="left", padx=(8, 4))
+        self.hack_entry = tk.Entry(add, bg=INPUT_BG, fg=PANEL_FG, relief="flat",
+                                   font=self.font, **CARET,
+                                   highlightthickness=0,
+                                   selectbackground=ACCENT_DARK)
+        self.hack_entry.pack(side="left", fill="x", expand=True, ipady=6)
+        self.hack_hint = tk.Label(add, text="Paste a link (+ which competition), Enter",
+                                  bg=INPUT_BG, fg=MUTED, font=self.font)
+        self.hack_hint.place(x=30 + CARET_GAP, rely=0.5, anchor="w")
+        self.hack_hint.bind("<Button-1>", lambda _e: self.hack_entry.focus_force())
+        self.hack_entry.bind("<KeyRelease>", lambda _e: self.update_hack_hint())
+        self.hack_entry.bind("<Return>", lambda _e: self.add_hack_from_entry())
+        self.hack_entry.bind("<Escape>", lambda _e: self.fx.hide(self.hacks_win))
+        self.hack_status = tk.Label(inner, text="", bg=PANEL_BG, fg=MUTED,
+                                    font=self.font_small, anchor="w", justify="left",
+                                    wraplength=HACKS_WIDTH - 10)
+        self.hack_status.pack(fill="x", padx=14, pady=(0, 4))
+        # Shown when a site blocks automatic reading: read the page text the person copied.
+        self.hack_paste_bar = tk.Frame(inner, bg=PANEL_BG)
+        self.icon_button(self.hack_paste_bar, "📋  Use copied page", self.paste_hack,
+                         font=("Segoe UI Emoji", 9), fg=ACCENT, side="left")
+        self.icon_button(self.hack_paste_bar, "Open page again",
+                         lambda: self.hack_paste_url and osplat.open_path(self.hack_paste_url),
+                         side="left")
+        self.icon_button(self.hack_paste_bar, "Cancel", self.cancel_paste_hack, side="right")
+
+        holder = tk.Frame(inner, bg=PANEL_BG)
+        holder.pack(fill="both", expand=True, padx=6, pady=(0, 10))
+        self.hack_canvas = tk.Canvas(holder, bg=PANEL_BG, highlightthickness=0,
+                                     width=HACKS_WIDTH, height=40)
+        self.hack_canvas.pack(fill="both", expand=True)
+        self.hack_list = tk.Frame(self.hack_canvas, bg=PANEL_BG)
+        self.hack_canvas.create_window(0, 0, window=self.hack_list, anchor="nw",
+                                       width=HACKS_WIDTH)
+        self.hack_canvas.bind("<MouseWheel>", self.scroll_hacks)
+        self.render_hacks()
+
+    def scroll_hacks(self, event: tk.Event) -> None:
+        self.hack_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+    def update_hack_hint(self) -> None:
+        if self.hack_entry.get():
+            self.hack_hint.place_forget()
+        else:
+            self.hack_hint.place(x=30 + CARET_GAP, rely=0.5, anchor="w")
+
+    def set_hack_status(self, text: str, fg: str = MUTED) -> None:
+        self.hack_status.configure(text=text, fg=fg)
+        if self.fx.shown(self.hacks_win):
+            self.place_popups()
+
+    def render_hacks(self) -> None:
+        for child in self.hack_list.winfo_children():
+            child.destroy()
+        self.hack_bars = []
+        self.hack_clocks = []
+        self.hack_mtime = hackathons.mtime()
+        now = hackathons.utc_now()
+        rows = hackathons.ranked(hackathons.load(), now)
+        viewing = next((e for e, _k, _a in rows if e.get("id") == self.hack_view), None)
+        if viewing is not None:
+            self.render_hack_detail(viewing, now)
+            return
+        self.hack_view = None
+        if not self.hack_add_frame.winfo_ismapped():
+            self.hack_add_frame.pack(fill="x", padx=12, pady=(0, 4),
+                                     before=self.hack_status)
+        active = sum(1 for _e, kind, _at in rows if kind in ("register", "starts", "submit"))
+        self.hacks_count.configure(
+            text=f"{active} active" if active else (f"{len(rows)} saved" if rows else ""))
+        if not rows:
+            tk.Label(self.hack_list, text="No hackathons yet. Paste a link above.",
+                     bg=PANEL_BG, fg=MUTED, font=self.font, pady=14).pack(fill="x")
+        for event, kind, at in rows:
+            self.hack_row(event, kind, at, now)
+        self.hack_list.update_idletasks()
+        height = min(self.hack_list.winfo_reqheight(), HACKS_MAX_LIST_PX)
+        self.hack_canvas.configure(height=height,
+                                   scrollregion=(0, 0, HACKS_WIDTH,
+                                                 self.hack_list.winfo_reqheight()))
+        if self.fx.shown(self.hacks_win):
+            self.place_popups()
+
+    def hack_row(self, event: dict, kind: str, at: float | None, now: float) -> None:
+        urgent = hackathons.is_urgent(kind, at, now)
+        done = kind == "submitted"
+        quiet = kind in ("missing", "closed")
+        name_fg = RED_SOFT if urgent else HACK_GREEN if done else MUTED if quiet else ACCENT_HOVER
+        row = tk.Frame(self.hack_list, bg=PANEL_BG)
+        row.pack(fill="x", padx=8, pady=(4, 8))
+
+        top = tk.Frame(row, bg=PANEL_BG)
+        top.pack(fill="x")
+        mark = "●" if urgent else "✔" if done else "◆"
+        tk.Label(top, text=mark, bg=PANEL_BG, fg=name_fg,
+                 font=self.font_small).pack(side="left", padx=(0, 6))
+        eid = event.get("id", "")
+        name = tk.Label(top, text=event.get("name", "Hackathon"), bg=PANEL_BG, fg=name_fg,
+                        font=self.font_bold, anchor="w", cursor="hand2")
+        name.pack(side="left")
+        name.bind("<Button-1>", lambda _e: self.open_hack(eid))
+        name.bind("<Enter>", lambda _e: name.configure(font=self.font_bold + ("underline",)))
+        name.bind("<Leave>", lambda _e: name.configure(font=self.font_bold))
+        if hackmode.active_id(self.hack_data) == eid:
+            tk.Label(top, text="⚡ ON", bg=PANEL_BG, fg=HACK_GREEN,
+                     font=self.font_small).pack(side="left", padx=6)
+        clock = tk.Label(top, text=hackathons.countdown(event, kind, at, now),
+                         bg=PANEL_BG, fg=RED_SOFT if urgent else PANEL_FG if not quiet else MUTED,
+                         font=(self.font[0], 9, "bold" if urgent else "normal"))
+        clock.pack(side="right")
+        self.hack_clocks.append((clock, event))
+
+        fraction = hackathons.progress(event, kind, at, now)
+        if fraction is not None:
+            self.hack_bar(row, fraction, urgent, done)
+            tk.Label(row, text=f"{int(fraction * 100)}% of this stretch", bg=PANEL_BG,
+                     fg=MUTED, font=self.font_small, anchor="w").pack(fill="x")
+
+        details = [d for d in (
+            (event.get("details") or {}).get("mode"),
+            (event.get("details") or {}).get("prize"),
+            f"Team {(event.get('details') or {}).get('teamSize')}"
+            if (event.get("details") or {}).get("teamSize") else None) if d]
+        if details:
+            tk.Label(row, text="  ·  ".join(details), bg=PANEL_BG, fg=MUTED,
+                     font=self.font_small, anchor="w").pack(fill="x")
+
+        actions = tk.Frame(row, bg=PANEL_BG)
+        actions.pack(fill="x", pady=(3, 0))
+        registered = bool(event.get("isRegistered"))
+        submitted = bool(event.get("isSubmitted"))
+        self.icon_button(actions, "Registered ✓" if registered else "Mark registered",
+                         lambda: self.mark_hack(eid, isRegistered=not registered),
+                         fg=HACK_GREEN if registered else MUTED, side="left")
+        self.icon_button(actions, "Submitted ✓" if submitted else "Mark submitted",
+                         lambda: self.mark_hack(eid, isSubmitted=not submitted),
+                         fg=HACK_GREEN if submitted else MUTED, side="left")
+        link = hackathons.link_of(event, kind)
+        if link:
+            self.icon_button(actions, "Open ↗", lambda: osplat.open_path(link),
+                             fg=ACCENT, side="left")
+        self.icon_button(actions, "Workspace ›", lambda: self.open_hack(eid),
+                         fg=ACCENT_HOVER, side="left")
+        if self.hack_removing == eid:
+            self.icon_button(actions, "Really remove?", lambda: self.remove_hack(eid),
+                             fg=RED_SOFT, hover_fg=RED, side="right")
+        else:
+            self.icon_button(actions, "Remove", lambda: self.ask_remove_hack(eid),
+                             side="right")
+        for w in (row, top, actions):
+            w.bind("<MouseWheel>", self.scroll_hacks)
+
+    def shimmer_hacks(self, now: float) -> None:
+        """A soft light sweeps along each bar, rows out of step, as on the strip."""
+        for n, (bar, items, base, glow) in enumerate(self.hack_bars):
+            sweep = ((now - self.t0) * 14 + n * 9) % (HACK_BAR_SEGMENTS + 16) - 8
+            for i, item in enumerate(items):
+                light = max(0.0, 1 - abs(i - sweep) / 4)
+                bar.itemconfigure(item, fill=lerp_color(base[i], glow, light * 0.7)
+                                  if light else base[i])
+
+    def tick_hack_clocks(self) -> None:
+        now = hackathons.utc_now()
+        for label, event in self.hack_clocks:
+            kind, at = hackathons.phase(event, now)
+            label.configure(text=hackathons.countdown(event, kind, at, now))
+
+    def hack_poll(self) -> None:
+        """Pick up changes from the mod or another pet, and keep countdowns live."""
+        try:
+            if self.fx.shown(self.hacks_win):
+                typing = self.root.focus_get() in getattr(self, "hack_inputs", ())
+                if hackathons.mtime() != self.hack_mtime and not typing:
+                    self.render_hacks()
+                else:
+                    self.tick_hack_clocks()
+            self.hack_mode_tick()
+        except (tk.TclError, KeyError):
+            pass
+        finally:
+            self.root.after(1000, self.hack_poll)
+
+    def toggle_hacks(self) -> None:
+        if self.fx.shown(self.hacks_win):
+            self.fx.hide(self.hacks_win)
+            return
+        for win in (self.bubble, self.history, self.hover, self.tasks_win):
+            self.fx.hide(win)
+        self.hack_removing = None
+        self.render_hacks()
+        self.place_popups()
+        self.fx.show(self.hacks_win, slide=1)
+        if self.hack_view is None:
+            self.focus_input(self.hacks_win, self.hack_entry)
+
