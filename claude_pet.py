@@ -1991,3 +1991,213 @@ class ClaudePet:
         if self.entry_text().strip() or self.listening or self.finishing:
             self.on_enter(None)
 
+    # ---------- hover quick actions (Type / Talk) ----------
+    def build_hover(self) -> None:
+        self.hover, inner = self.popup()
+        self.hover_job: str | None = None
+        for i, (text, action) in enumerate((("⌨  Type", self.show_bar),
+                                            ("🎤  Talk", self.talk),
+                                            ("📷  Snip", self.snip),
+                                            ("✓  Tasks", self.toggle_tasks),
+                                            ("🏆  Hackathons", self.toggle_hacks))):
+            if i:
+                tk.Frame(inner, bg=BORDER, width=1).pack(side="left", fill="y",
+                                                         pady=6)
+            btn = tk.Label(inner, text=text, bg=PANEL_BG, fg=PANEL_FG,
+                           font=("Segoe UI Emoji", 9), cursor="hand2",
+                           padx=12, pady=5)
+            btn.pack(side="left")
+            btn.bind("<Enter>", lambda _e, b=btn: (b.configure(bg=HOVER_BG),
+                                                   self.hover_enter()))
+            btn.bind("<Leave>", lambda _e, b=btn: (b.configure(bg=PANEL_BG),
+                                                   self.hover_leave()))
+            btn.bind("<Button-1>", lambda _e, a=action: (self.fx.hide(self.hover), a()))
+
+    def hover_enter(self) -> None:
+        if self.hover_job:
+            self.root.after_cancel(self.hover_job)
+            self.hover_job = None
+        if (self.fx.shown(self.bar) or self.drag_start
+                or self.fx.shown(self.hover)):
+            return
+        self.place_popups()
+        self.fx.show(self.hover, slide=-1)
+        self.show_usage_ring()
+
+    def hover_leave(self) -> None:
+        # Short delay so the pointer can travel from the pet onto the buttons.
+        if self.hover_job:
+            self.root.after_cancel(self.hover_job)
+        self.hover_job = self.root.after(350, self.hover_hide)
+
+    def hover_hide(self) -> None:
+        self.hover_job = None
+        self.fx.hide(self.hover)
+        self.usage_ring.hide()
+
+    def show_bar(self) -> None:
+        self.fx.hide(self.hover)
+        self.last_active = time.time()
+        if preload_whisper:  # you may talk next: warm the mic model meanwhile
+            preload_whisper()
+        self.place_popups()
+        self.fx.show(self.bar, slide=-1 if self.bar_below else 1)
+        self.focus_input(self.bar, self.entry)
+        if self.unread:
+            self.unread = False
+            self.show_bubble()
+
+    def toggle_bar(self) -> None:
+        if self.fx.shown(self.bar):
+            self.hide_all()
+        else:
+            self.show_bar()
+
+    def hide_all(self) -> None:
+        if self.listening or self.finishing:
+            self.cancel_listening()
+        for win in (self.bar, self.bubble, self.history, self.hover,
+                    self.tasks_win, self.drop):
+            self.fx.hide(win)
+
+    def on_enter(self, event: tk.Event | None) -> str | None:
+        if event is not None and event.state & 0x0001:  # Shift+Enter: new line
+            self.root.after(1, self.update_placeholder)
+            return None
+        if self.listening or self.finishing:
+            # Send once the last spoken words are transcribed.
+            self.send_pending = True
+            self.stop_listening()
+            return "break"
+        prompt = self.entry_text().strip()
+        if self.attachment and not self.busy:
+            self.set_entry("")
+            self.ask_attachment(prompt)
+            return "break"
+        if prompt.startswith(("+ ", "/todo ")):  # quick add, no Claude call
+            self.set_entry("")
+            self.add_task(prompt.split(" ", 1)[1])
+            return "break"
+        if prompt and not self.busy:
+            self.set_entry("")
+            self.send(prompt, voice=self.voice_used)
+            self.voice_used = False
+        return "break"
+
+    # ---------- reply bubble ----------
+    def build_bubble(self) -> None:
+        self.bubble, inner = self.popup()
+        self.bubble_text = tk.Text(inner, wrap="word", bg=PANEL_BG, fg=PANEL_FG,
+                                   relief="flat", font=self.font, padx=14,
+                                   pady=10, width=BUBBLE_CHARS, height=1,
+                                   cursor="arrow", spacing1=1, spacing3=1,
+                                   highlightthickness=0,
+                                   selectbackground=ACCENT_DARK)
+        self.bubble_text.pack(fill="both", expand=True)
+        setup_markdown(self.bubble_text, PANEL_FG, MUTED, ACCENT, INPUT_BG,
+                       self.font)
+        self.bubble_text.tag_configure("info", foreground=MUTED)
+        self.bubble_text.tag_configure("error", foreground="#FF8A80")
+        self.bubble_text.tag_configure("prompt", foreground=MUTED,
+                                       font=(self.font[0], 9, "italic"),
+                                       spacing3=6)
+        self.bubble_text.tag_configure("think", foreground=ACCENT)
+        self.bubble_text.tag_configure("stream_caret", foreground=ACCENT)
+        self.action_row = tk.Frame(inner, bg=PANEL_BG)
+        self.action_row.pack(fill="x", padx=12)
+        footer = tk.Frame(inner, bg=PANEL_BG)
+        footer.pack(fill="x", padx=8, pady=(0, 6))
+        self.icon_button(footer, "✕", lambda: self.fx.hide(self.bubble),
+                         side="right")
+        self.icon_button(footer, "History", self.toggle_history, side="right")
+        self.copy_btn = self.icon_button(footer, "Copy", self.copy_reply,
+                                         side="right")
+        self.tool_tag = tk.Label(footer, text="", bg=PANEL_BG, fg=MUTED,
+                                 font=self.font_small)
+        self.tool_tag.pack(side="left", padx=6)
+        self.bubble_text.bind("<Escape>", lambda _e: self.hide_all())
+        self.bubble_text.bind("<Configure>", lambda _e: self.fit_bubble())
+
+    def flash_copy(self) -> None:
+        self.copy_btn.configure(text="Copied ✓", fg=ACCENT)
+        self.root.after(1200, lambda: self.copy_btn.configure(text="Copy", fg=MUTED))
+
+    def set_actions(self, actions: list[tuple[str, Callable[[], None]]],
+                    stack: bool = False) -> None:
+        """Pill buttons under the bubble text (e.g. Open tasks / Snooze).
+
+        `stack` puts each button on its own full-width row (choice lists).
+        """
+        for child in self.action_row.winfo_children():
+            child.destroy()
+        for i, (label, fn) in enumerate(actions):
+            primary = i == 0
+            bg = ACCENT if primary else INPUT_BG
+            btn = tk.Label(self.action_row, text=label, cursor="hand2", bg=bg,
+                           fg=PANEL_BG if primary else PANEL_FG,
+                           font=self.font_small, padx=10, pady=3,
+                           anchor="w" if stack else "center")
+            if stack:
+                btn.pack(side="top", fill="x", pady=(0, 4))
+            else:
+                btn.pack(side="left", padx=(0, 6), pady=(0, 6))
+            hover = ACCENT_HOVER if primary else HOVER_BG
+            btn.bind("<Enter>", lambda _e, b=btn, c=hover: b.configure(bg=c))
+            btn.bind("<Leave>", lambda _e, b=btn, c=bg: b.configure(bg=c))
+            btn.bind("<Button-1>", lambda _e, f=fn: (self.fx.hide(self.bubble), f()))
+
+    def set_bubble(self, text: str, tag: str = "", markdown: bool = False,
+                   reveal: bool = False,
+                   actions: list[tuple[str, Callable[[], None]]] | None = None,
+                   stack: bool = False) -> None:
+        """Replace bubble content; markdown replies can type themselves out."""
+        self.set_actions(actions or [], stack)
+        if self.reminder_hide_job:
+            self.root.after_cancel(self.reminder_hide_job)
+            self.reminder_hide_job = None
+        t = self.bubble_text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+        if markdown:
+            plain = render_markdown(t, text)
+        else:
+            t.insert("end", text, tag)
+            plain = text
+        # shrink-to-fit width for short answers
+        longest = max((len(line) for line in plain.split("\n")), default=0)
+        t.configure(width=min(max(longest + 2, BUBBLE_MIN_CHARS), BUBBLE_CHARS))
+        total = len(t.get("1.0", "end-1c"))
+        if reveal and total > 12:
+            t.tag_add("hidden", "1.0 + 1 chars", "end")
+            self.reveal_total, self.reveal_shown = total, 1
+            # long answers type faster; never longer than ~0.9 s
+            self.reveal_start = time.perf_counter()
+            self.reveal_dur = min(0.9, 0.25 + total / 700)
+        else:
+            self.reveal_total = self.reveal_shown = 0
+        t.configure(state="disabled")
+        self.fit_bubble()
+        t.yview_moveto(0)
+
+    def fit_bubble(self) -> None:
+        """Size the bubble to its wrapped text (re-run once it has real width)."""
+        t = self.bubble_text
+        t.update_idletasks()
+        breaks = t.count("1.0", "end-1c", "displaylines")
+        height = min((breaks[0] if breaks else 0) + 1, BUBBLE_MAX_LINES)
+        if int(t.cget("height")) != height:
+            t.configure(height=height)
+            if self.fx.shown(self.bubble):
+                self.place_popups()
+
+    def show_bubble(self) -> None:
+        self.fx.hide(self.history)
+        self.fx.hide(self.tasks_win)
+        self.place_popups()
+        self.fx.show(self.bubble, slide=1)
+
+    def status(self, text: str, tag: str = "info") -> None:
+        self.tool_tag.configure(text="")
+        self.set_bubble(text, tag)
+        self.show_bubble()
+
