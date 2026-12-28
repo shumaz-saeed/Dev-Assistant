@@ -3543,3 +3543,220 @@ class ClaudePet:
             self.count_keys(save=True)
             self.key_counter.stop()
 
+    def count_keys(self, save: bool = False) -> None:
+        """Move new presses into today's count; save about once a minute."""
+        record, milestone = keys.add(self.state, self.key_counter.take())
+        now = time.time()
+        if save or record or milestone or now - self.keys_saved > 60:
+            self.keys_saved = now
+            save_state(self.state)
+        if milestone:
+            total = keys.stats(self.state)["total"]
+            self.cc_show(f"⌨ **{keys.short(total)} keystrokes** typed with me! 🎉",
+                         [("Stats", self.show_keys)], shake=False, auto_hide=8,
+                         tag="Keystrokes")
+        elif record:
+            self.cc_show(f"⌨ **New record!** {keys.today_count(self.state):,} keys "
+                         "today, your best day yet. 🔥",
+                         [("Stats", self.show_keys)], shake=False, auto_hide=8,
+                         tag="Keystrokes")
+
+    def show_keys(self) -> None:
+        self.count_keys()
+        md = keys.summary(self.state)
+        if not self.keys_var.get():
+            md += "\n\n*Counting is off (menu > Keystrokes).*"
+        elif not getattr(self.key_counter, "available", True):
+            md += "\n\n*Counter unavailable on this desktop (count only; keys are never stored).*"
+        self.cc_show(md, [], shake=False, auto_hide=None, tag="Keystrokes")
+
+    # ---------- updates ----------
+    def update_poll(self) -> None:
+        try:
+            self.update_check()
+        finally:
+            self.root.after(updater.CHECK_EVERY_SECONDS * 1000, self.update_poll)
+
+    def update_check(self, manual: bool = False) -> None:
+        """Ask about a newer release once a day, after an AI is linked."""
+        if not self.app_version:
+            if manual:
+                self.status("Running from source: update with git pull.", "info")
+            return
+        if self.update_checking:
+            return
+        if not manual and (not self.linked()
+                           or self.state.get("update_asked_day") == updater.today()):
+            return
+        self.update_checking = True
+        if manual:
+            self.status("Checking for updates…", "info")
+        current = self.app_version
+
+        def work() -> None:
+            try:
+                latest = updater.latest_version()
+            except (OSError, ValueError, KeyError) as e:
+                self.post(lambda: self.update_done(manual and f"Couldn't check for updates: {e}"))
+                return
+            if not updater.newer(latest, current):
+                self.post(lambda: self.update_done(
+                    manual and f"Boba is up to date (v{current})."))
+                return
+            notes = updater.release_notes(latest)
+            self.post(lambda: (self.update_done(""), self.offer_update(latest, notes)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_done(self, message: str | bool) -> None:
+        self.update_checking = False
+        if message:
+            self.status(str(message), "info")
+
+    def offer_update(self, latest: str, notes: str) -> None:
+        self.state["update_asked_day"] = updater.today()  # "Later" = ask tomorrow
+        save_state(self.state)
+        md = f"✨ **Boba v{latest} is ready!** You have v{self.app_version}."
+        if notes:
+            md += f"\n\n{notes}"
+        self.cc_show(md, [("Update now", lambda: self.update_now(latest)),
+                          ("Later", self.update_later),
+                          ("What's new", lambda: webbrowser.open(updater.RELEASES_PAGE))],
+                     shake=False, auto_hide=None, tag="Update")
+
+    def update_later(self) -> None:
+        self.fx.hide(self.bubble)
+        self.status("OK, I'll ask again tomorrow.", "info")
+
+    def update_now(self, latest: str) -> None:
+        log = pet_paths.DATA_DIR / "update.log"
+        try:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            updater.start_update(log)
+        except OSError as e:
+            self.status(f"Update failed to start: {e}", "error")
+            return
+        self.cc_show(f"⏳ Updating to **v{latest}**… I'll be back in a moment.", [],
+                     shake=False, auto_hide=None, tag="Update")
+        self.root.after(1500, self.quit)
+
+    def announce_update(self) -> None:
+        """First start after an update: say so, with the release notes."""
+        if not self.app_version:
+            return
+        last = self.state.get("last_version")
+        self.state["last_version"] = self.app_version
+        save_state(self.state)
+        if not last or not updater.newer(self.app_version, last):
+            return
+        ver = self.app_version
+
+        def work() -> None:
+            notes = updater.release_notes(ver)
+            md = f"🎉 **Updated to v{ver}!**" + (f"\n\n{notes}" if notes else "")
+            self.post(lambda: self.cc_show(md, [], shake=False, auto_hide=20, tag="Update"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---------- water reminder ----------
+    def on_water_toggle(self) -> None:
+        self.save_flag("water", self.water_var)
+        self.water_next = time.time() + water.INTERVAL_SECONDS
+        if self.water_var.get():
+            self.status("Water reminder on: one glass every hour.", "info")
+
+    def check_water(self) -> None:
+        if not self.water_var.get():
+            return
+        if water.due(self.water_next, time.time(), water.idle_seconds()):
+            self.water_alarm()
+
+    def water_alarm(self) -> None:
+        """Ring, show the bubble, then say it out loud after the chime."""
+        self.water_next = time.time() + water.SNOOZE_SECONDS  # until answered
+        n = water.glasses_today(self.state)
+        water.chime()
+        self.remind(f"💧 **Water time!** Drink **1 glass of water** now.\n"
+                    f"*Today: {n}/{water.DAILY_GOAL} glasses.*",
+                    [("I drank it ✓", self.drank_water),
+                     ("Snooze 10 min", self.snooze_water),
+                     ("Stop reminders", self.stop_water)], shake=True)
+        self.tool_tag.configure(text="Water")
+        self.root.after(int(water.chime_seconds() * 1000) + 200,
+                        lambda: self.water_var.get() and self.speak(water.SPOKEN))
+
+    def drank_water(self) -> None:
+        n = water.add_glass(self.state)
+        save_state(self.state)
+        self.water_next = time.time() + water.INTERVAL_SECONDS
+        self.stop_speaking()
+        cheer = " Goal reached! 🎉" if n == water.DAILY_GOAL else ""
+        self.remind(f"💧 Nice! **{n}/{water.DAILY_GOAL}** glasses today.{cheer}\n"
+                    "Next reminder in 1 hour.", auto_hide=6)
+        self.tool_tag.configure(text="Water")
+        self.happy_until = self.sparkle_until = time.time() + 2.5
+
+    def snooze_water(self) -> None:
+        self.water_next = time.time() + water.SNOOZE_SECONDS
+        self.stop_speaking()
+        self.fx.hide(self.bubble)
+        self.status("OK, I'll remind you about water in 10 minutes.", "info")
+
+    def stop_water(self) -> None:
+        """Turn the reminder off; the menu checkbox turns it back on."""
+        self.water_var.set(False)
+        self.on_water_toggle()
+        self.stop_speaking()
+        self.fx.hide(self.bubble)
+        self.status("Water reminder off. Turn it on again from the menu.", "info")
+
+    # ---------- attachments: dropped files / text, screenshots ----------
+    def build_attach_chip(self) -> None:
+        """Small "📎 name ✕" chip above the text in the ask box."""
+        self.attach_chip = tk.Label(self.entry.master, bg=INPUT_BG, fg=PANEL_FG,
+                                    font=self.font_small, padx=8, pady=2,
+                                    cursor="hand2", anchor="w")
+        self.attach_chip.bind("<Button-1>", lambda _e: self.set_attachment(None))
+        self.attach_chip.bind("<Enter>", lambda _e: self.attach_chip.configure(
+            fg="#FF8A80"))
+        self.attach_chip.bind("<Leave>", lambda _e: self.attach_chip.configure(
+            fg=PANEL_FG))
+
+    def set_attachment(self, att: dict | None) -> None:
+        self.attachment = att
+        if att:
+            self.attach_chip.configure(text=f"{att['label']}   ✕")
+            self.attach_chip.pack(anchor="w", pady=(0, 6), before=self.entry)
+            hint = {"image": "Ask about this screenshot…",
+                    "files": "Ask about this file…",
+                    "text": "Ask about this text…"}[att["kind"]]
+        else:
+            self.attach_chip.pack_forget()
+            hint = f"Ask {self.provider_name()}…"
+        self.placeholder.configure(text=hint)
+        if self.fx.shown(self.bar):
+            self.place_popups()
+
+    def ask_attachment(self, question: str) -> None:
+        """Send the attachment with a question (empty: a sensible default)."""
+        att = self.attachment
+        self.set_attachment(None)
+        if not att:
+            return
+        if att["kind"] == "image":
+            q = question or SHOT_ACTIONS["Explain"]
+            prompt = (f"Image file: {att['path']}\n"
+                      f"Read (view) that image, then: {q}")
+            self.send(prompt, False, scoped="Read", shown=f"📷 {q}",
+                      media={"images": [att["path"]]})
+        elif att["kind"] == "files":
+            q = question or DROP_ACTIONS["Explain"]
+            listing = "\n".join(att["paths"])
+            prompt = f"File(s):\n{listing}\nRead them, then: {q}"
+            self.send(prompt, False, scoped="Read,Glob,Grep",
+                      shown=f"📄 {att['label']}: {q}", media={"files": att["paths"]})
+        else:
+            q = question or DROP_ACTIONS["Explain"]
+            prompt = f"{q}\n\n<text>\n{att['text']}\n</text>"
+            self.send(prompt, False, scoped=False, shown=f"📝 {att['label']}: {q}")
+
